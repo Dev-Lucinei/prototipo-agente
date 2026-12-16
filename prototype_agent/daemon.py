@@ -109,6 +109,54 @@ class AgentDaemon:
         })
         return {"approved": True, "approval_id": approval_id}
 
+    def _make_tool_approver(self, session_id: str):
+        def approver(req: dict) -> dict:
+            import uuid as _uuid
+            # Reuse an existing approved matching approval (same tool+fingerprint)
+            fp = req.get("fingerprint")
+            for aid, item in self._pending_approvals.items():
+                if not item.get("approved"):
+                    continue
+                if item.get("consumed"):
+                    continue
+                if item.get("tool") == req.get("tool") and item.get("fingerprint") == fp:
+                    item["consumed"] = True
+                    return {"approved": True, "approval_id": aid}
+            approval_id = "apr-" + _uuid.uuid4().hex[:10]
+            pending = {
+                "approval_id": approval_id,
+                "action": req.get("tool"),
+                "action_class": req.get("action_class"),
+                "tool": req.get("tool"),
+                "args_summary": req.get("args_summary"),
+                "path": req.get("path"),
+                "command": req.get("command"),
+                "argv": req.get("argv"),
+                "cwd": req.get("cwd"),
+                "reason": req.get("reason"),
+                "sensitive": req.get("sensitive"),
+                "fingerprint": req.get("fingerprint"),
+                "session_id": session_id,
+                "created_at": utcnow(),
+                "approved": False,
+            }
+            self._pending_approvals[approval_id] = pending
+            self._log_policy_decision({
+                "action": req.get("tool"),
+                "action_class": req.get("action_class"),
+                "decision": "pending",
+                "approval_id": approval_id,
+                "reason": req.get("reason"),
+                "session_id": session_id,
+            })
+            return {
+                "approved": False,
+                "pending": True,
+                "approval_id": approval_id,
+                "reason": f"aprovação explícita pendente (approval_id={approval_id})",
+            }
+        return approver
+
     def _classify_message(self, message: str, approved: bool = False):
         if message.startswith("/lembrar "):
             return evaluate_action("lembrar", detail="memory_write", approved=approved)
@@ -189,10 +237,41 @@ class AgentDaemon:
             return result["stdout"] or result["stderr"] or f"(exit {result['exit_code']})"
         if message == "/status":
             return json.dumps(self.status(), ensure_ascii=False, indent=2)
-        system = self.home.load_context()
-        return self.brain.complete(
-            system, session.prompt_messages(), self.home.identity_name(),
-            session_key=session.session_id)
+        # Chat normal: integra com ToolLoop (modelo pede ferramenta -> policy/aprovação -> executa -> observação -> submit_result)
+        system_context = self.home.load_context()
+        # inclui histórico recente como contexto textual (sem inferência de tool call)
+        history_lines = []
+        for m in session.prompt_messages()[:-1]:
+            history_lines.append(f"{m.get('role')}: {m.get('content','')}")
+        if history_lines:
+            system_context = system_context + "\n\nHistórico recente:\n" + "\n".join(history_lines[-20:])
+        ctx = ToolContext(workspace_root=self.home.root / "workspace")
+        config = ToolLoopConfig(
+            mode=self.tool_mode,
+            max_iterations=8,
+            tool_timeout_seconds=30,
+            approver=self._make_tool_approver(session.session_id),
+            event_log=self.event_log,
+            system_context=system_context,
+        )
+        loop = ToolLoop(registry=self.tool_registry, brain=self.brain, ctx=ctx, config=config)
+        result = loop.run(message)
+
+        # Se houve aprovação pendente, retornar ação exata
+        pending = [p for p in self._pending_approvals.values() if p.get("session_id") == session.session_id and not p.get("approved")]
+        if pending and result.status in ("blocked", "incomplete"):
+            last = pending[-1]
+            return (
+                f"Ação pendente de aprovação explícita (approval_id={last['approval_id']}). "
+                f"Ferramenta={last.get('tool')} classe={last.get('action_class')} "
+                f"path={last.get('path')} argv={last.get('argv')} cwd={last.get('cwd')} "
+                f"args={json.dumps(last.get('args_summary'), ensure_ascii=False)}. "
+                f"Motivo: {last.get('reason')}. "
+                f"Status do loop: {result.status}. Resumo: {result.summary}"
+            )
+        if result.status == "done":
+            return result.summary or "(sem resumo)"
+        return f"[{result.status}] {result.summary}".strip()
 
     # --- trabalhos de fundo -------------------------------------------------
     def heartbeat_once(self) -> dict:
@@ -280,7 +359,7 @@ class AgentDaemon:
             mode=mode,
             max_iterations=max_iterations,
             tool_timeout_seconds=tool_timeout_seconds,
-            approver=approver,
+            approver=approver or self._make_tool_approver("tool_task"),
             event_log=self.event_log,
             cancel_event=cancel_event,
         )

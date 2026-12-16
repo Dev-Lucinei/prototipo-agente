@@ -18,6 +18,7 @@ import json
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 
 from .events import EventLog
@@ -50,6 +51,7 @@ class ToolLoopConfig:
     cancel_event: threading.Event | None = None
     approver: Callable[[dict[str, Any]], bool] | None = None
     event_log: EventLog | None = None
+    system_context: str = ""
 
 
 class FakeToolBrain:
@@ -61,8 +63,8 @@ class FakeToolBrain:
         self._responses = list(responses)
         self.calls: list[dict[str, Any]] = []
 
-    def next_tool_response(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
-        self.calls.append({"messages": messages})
+    def next_tool_response(self, messages: list[dict[str, Any]], tools_schema=None) -> dict[str, Any]:
+        self.calls.append({"messages": messages, "tools_schema": tools_schema})
         if self._responses:
             return self._responses.pop(0)
         return {"tool_calls": [{"name": "submit_result", "args": {"status": "incomplete", "summary": "sem mais respostas"}}]}
@@ -82,8 +84,34 @@ def _hash_file(path) -> str | None:
         return None
 
 
+def build_tool_system_prompt(registry: ToolRegistry, mode: Any = DEFAULT_TOOL_MODE) -> str:
+    """Gera prompt do sistema a partir do registro real de ferramentas."""
+    specs = registry.list_specs()
+    lines = [
+        "Você é um agente que executa tarefas usando SOMENTE as ferramentas registradas.",
+        "PROTOCOLO ÚNICO (obrigatório): responda APENAS com um objeto JSON estrito no formato:",
+        '{"tool_calls":[{"name":"NOME","args":{...}}]}',
+        "Regras:",
+        "- Não responda texto livre. Não use outro formato (ex.: {\"tool\":...} é inválido).",
+        "- \"name\" deve ser o nome exato de uma ferramenta registrada.",
+        "- \"args\" deve ser um objeto JSON que valida no schema da ferramenta (sem campos extras).",
+        "- Use submit_result para entrega final (exatamente uma vez, quando a tarefa estiver concluída).",
+        "- Leituras (classe A) podem ser solicitadas em lote; escritas/execuções são sequenciais.",
+        "- Se receber observação de erro/malformed/unknown/policy, corrija e continue.",
+        "",
+        f"Modo de permissão atual: {getattr(mode, 'value', mode)}",
+        "",
+        "Ferramentas registradas:",
+    ]
+    for s in specs:
+        schema = s.schema
+        lines.append(f"- {s.name} (classe {s.action_class}): {s.description}")
+        lines.append(f"  schema: {json.dumps(schema, ensure_ascii=False)}")
+    return "\n".join(lines)
+
+
 def _parse_tool_calls_from_response(response: Any) -> tuple[list[ToolCallRequest], list[dict[str, Any]]]:
-    """Retorna (calls, errors). Aceita somente estrutura nativa ou envelope JSON estrito."""
+    """Retorna (calls, errors). Aceita somente envelope JSON estrito no formato oficial."""
     errors: list[dict[str, Any]] = []
     calls: list[ToolCallRequest] = []
 
@@ -94,6 +122,10 @@ def _parse_tool_calls_from_response(response: Any) -> tuple[list[ToolCallRequest
     if isinstance(response, dict):
         if response.get("malformed"):
             return calls, [err("malformed_tool_call", "chamada malformada do modelo", {"raw_type": "malformed"})]
+        # reject legacy/invalid envelope {"tool": ...}
+        if "tool" in response and "tool_calls" not in response:
+            return calls, [err("malformed_tool_call", "formato inválido: use {\"tool_calls\":[{\"name\":...,\"args\":{...}}]}", {"hint": "tool_calls"})]
+
         if "tool_calls" in response:
             raw_calls = response.get("tool_calls")
             if not isinstance(raw_calls, list):
@@ -114,18 +146,7 @@ def _parse_tool_calls_from_response(response: Any) -> tuple[list[ToolCallRequest
                     continue
                 calls.append(ToolCallRequest(name=name, args=args, id=str(item.get("id") or f"call_{i}")))
             return calls, errors
-        if "tool_call" in response:
-            # single envelope
-            item = response.get("tool_call")
-            if not isinstance(item, dict):
-                return calls, [err("malformed_tool_call", "tool_call deve ser objeto")]
-            name = item.get("name")
-            args = item.get("args", {})
-            if not isinstance(name, str) or not name:
-                return calls, [err("malformed_tool_call", "nome de ferramenta ausente/inválido")]
-            if not isinstance(args, dict):
-                return calls, [err("malformed_tool_call", "args deve ser objeto")]
-            return [ToolCallRequest(name=name, args=args, id=str(item.get("id") or "call_0"))], []
+
         # dict without tool_calls: could be a final text message container
         if "content" in response and isinstance(response.get("content"), str):
             return _parse_tool_calls_from_text(response["content"])
@@ -138,7 +159,7 @@ def _parse_tool_calls_from_response(response: Any) -> tuple[list[ToolCallRequest
 
 
 def _parse_tool_calls_from_text(text: str) -> tuple[list[ToolCallRequest], list[dict[str, Any]]]:
-    """Fallback estrito: só aceita se o texto inteiro for um envelope JSON válido."""
+    """Fallback estrito: só aceita se o texto inteiro for um envelope JSON válido no formato oficial."""
     if not isinstance(text, str):
         return [], [err("malformed_tool_call", "resposta não é texto")]
     stripped = text.strip()
@@ -148,11 +169,13 @@ def _parse_tool_calls_from_text(text: str) -> tuple[list[ToolCallRequest], list[
     try:
         obj = json.loads(stripped)
     except Exception:
-        return [], [err("malformed_tool_call", "resposta não é envelope JSON estrito")]
+        return [], [err("malformed_tool_call", "resposta não é envelope JSON estrito (formato oficial: {\"tool_calls\":[{\"name\":...,\"args\":{...}}]})")]
     if not isinstance(obj, dict):
         return [], [err("malformed_tool_call", "envelope JSON deve ser objeto")]
-    if "tool_calls" not in obj and "tool_call" not in obj:
-        return [], [err("malformed_tool_call", "envelope JSON sem tool_call/tool_calls")]
+    if "tool" in obj and "tool_calls" not in obj:
+        return [], [err("malformed_tool_call", "formato inválido: use {\"tool_calls\":[{\"name\":...,\"args\":{...}}]}", {"hint": "tool_calls"})]
+    if "tool_calls" not in obj:
+        return [], [err("malformed_tool_call", "envelope JSON sem tool_calls")]
     return _parse_tool_calls_from_response(obj)
 
 
@@ -168,6 +191,33 @@ def _approval_fingerprint(tool_name: str, args: dict[str, Any], ctx: ToolContext
                 paths.append({"arg": key, "path": raw, "hash": _hash_file(resolved)})
             except Exception:
                 paths.append({"arg": key, "path": raw, "hash": None})
+
+    # apply_patch: vincula hash do patch e de todos os arquivos afetados
+    if tool_name == "apply_patch" and isinstance(args.get("patch"), str):
+        patch = args["patch"]
+        fp["patch_hash"] = hashlib.sha256(patch.encode("utf-8", errors="replace")).hexdigest()
+        targets = []
+        for line in patch.splitlines():
+            if line.startswith("+++ "):
+                p = line[4:].strip()
+                if p == "/dev/null":
+                    continue
+                if p.startswith("b/"):
+                    p = p[2:]
+                targets.append(p)
+        # dedupe preserving order
+        seen = set()
+        uniq = []
+        for target in targets:
+            if target not in seen:
+                seen.add(target)
+                uniq.append(target)
+        for raw in uniq:
+            try:
+                resolved = resolve_workspace_path(raw, ctx, for_write=False)
+                paths.append({"arg": "patch_target", "path": raw, "hash": _hash_file(resolved)})
+            except Exception:
+                paths.append({"arg": "patch_target", "path": raw, "hash": None})
     fp["paths"] = paths
     return fp
 
@@ -181,8 +231,37 @@ def _args_summary(args: dict[str, Any]) -> dict[str, Any]:
                 out[k] = {"len": len(v), "sha256": hashlib.sha256(v.encode("utf-8", errors="replace")).hexdigest()[:16]}
             else:
                 out[k] = {"type": type(v).__name__}
-        elif k in ("argv", "command", "cwd", "path", "src", "dst", "pattern", "steps", "status", "summary"):
+        elif k in ("cwd", "path", "src", "dst", "status"):
             out[k] = v
+        elif k == "pattern":
+            if isinstance(v, str):
+                out[k] = v[:120]
+            else:
+                out[k] = v
+        elif k == "steps":
+            if isinstance(v, list):
+                out[k] = {"count": len(v)}
+            else:
+                out[k] = {"type": type(v).__name__}
+        elif k in ("argv",):
+            if isinstance(v, list):
+                safe = []
+                for item in v[:10]:
+                    s = str(item)
+                    safe.append(s[:80] + ("..." if len(s) > 80 else ""))
+                out[k] = {"count": len(v), "items": safe}
+            else:
+                out[k] = {"type": type(v).__name__}
+        elif k in ("command",):
+            if isinstance(v, str):
+                out[k] = {"len": len(v), "sha256": hashlib.sha256(v.encode('utf-8', errors='replace')).hexdigest()[:16]}
+            else:
+                out[k] = {"type": type(v).__name__}
+        elif k == "summary":
+            if isinstance(v, str):
+                out[k] = {"len": len(v), "sha256": hashlib.sha256(v.encode('utf-8', errors='replace')).hexdigest()[:16]}
+            else:
+                out[k] = {"type": type(v).__name__}
         else:
             out[k] = v if isinstance(v, (str, int, bool, list)) else type(v).__name__
     return out
@@ -210,8 +289,11 @@ class ToolLoop:
         return bool(ev and ev.is_set())
 
     def run(self, task: str) -> ToolLoopResult:
+        system_prompt = build_tool_system_prompt(self.registry, self.config.mode)
+        if self.config.system_context:
+            system_prompt = self.config.system_context + "\n\n" + system_prompt
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": "Você é um agente de ferramentas. Responda com tool_calls estruturadas ou envelope JSON estrito."},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": task},
         ]
         observations: list[dict[str, Any]] = []
@@ -255,7 +337,12 @@ class ToolLoop:
     def _brain_next(self, messages: list[dict[str, Any]]) -> Any:
         # support FakeToolBrain and brains with next_tool_response
         if hasattr(self.brain, "next_tool_response"):
-            return self.brain.next_tool_response(messages)
+            fn = self.brain.next_tool_response
+            tools_schema = self.registry.schemas()
+            try:
+                return fn(messages, tools_schema=tools_schema)
+            except TypeError:
+                return fn(messages)
         # fallback: try complete() returning text and parse strict JSON
         if hasattr(self.brain, "complete"):
             text = self.brain.complete("", messages, "agent")
@@ -336,6 +423,7 @@ class ToolLoop:
         sensitive = self._is_sensitive_call(call)
         decision = evaluate_tool_call(call.name, spec.action_class, self.config.mode,
                                       sensitive=sensitive, approved=False)
+        approval_id = None
         approved = False
         fingerprint = _approval_fingerprint(call.name, call.args, self.ctx)
 
@@ -345,7 +433,7 @@ class ToolLoop:
                 req = {
                     "tool": call.name,
                     "args_summary": _args_summary(call.args),
-                    "action_class": spec.action_class,
+                    "action_class": decision.action_class.value,
                     "reason": decision.reason,
                     "sensitive": sensitive,
                     "fingerprint": fingerprint,
@@ -359,18 +447,32 @@ class ToolLoop:
                     req["argv"] = call.args.get("argv")
                 if "cwd" in call.args:
                     req["cwd"] = call.args.get("cwd")
-                approved = bool(self.config.approver(req))
+                approval_result = self.config.approver(req)
+                if isinstance(approval_result, dict):
+                    approved = bool(approval_result.get("approved"))
+                    approval_id = approval_result.get("approval_id")
+                    approval_pending = bool(approval_result.get("pending"))
+                    approval_reason = approval_result.get("reason")
+                else:
+                    approved = bool(approval_result)
+                    approval_pending = False
+                    approval_reason = None
                 if approved:
                     # recheck fingerprint (invalidate if changed)
                     fp2 = _approval_fingerprint(call.name, call.args, self.ctx)
                     if fp2 != fingerprint:
-                        self._log("tool_call", {"tool": call.name, "action_class": spec.action_class, "ok": False, "error_code": "approval_invalidated", "approval": "invalidated"})
-                        return err("approval_invalidated", "aprovação invalidada: arquivo mudou entre aprovação e execução", {"tool": call.name})
+                        self._log("tool_call", {"tool": call.name, "action_class": spec.action_class, "ok": False, "error_code": "approval_invalidated", "approval": "invalidated", "approval_id": approval_id})
+                        return err("approval_invalidated", "aprovação invalidada: arquivo mudou entre aprovação e execução", {"tool": call.name, "approval_id": approval_id})
                     decision = evaluate_tool_call(call.name, spec.action_class, self.config.mode,
                                                   sensitive=sensitive, approved=True)
                 else:
-                    self._log("tool_call", {"tool": call.name, "action_class": spec.action_class, "ok": False, "error_code": "approval_denied", "approval": "denied"})
-                    return err("approval_denied", "aprovação negada", {"tool": call.name, "reason": decision.reason})
+                    code = "approval_required" if approval_pending else "approval_denied"
+                    msg = approval_reason or ("aprovação explícita pendente" if approval_pending else "aprovação negada")
+                    details = {"tool": call.name, "reason": decision.reason}
+                    if approval_id:
+                        details["approval_id"] = approval_id
+                    self._log("tool_call", {"tool": call.name, "action_class": spec.action_class, "ok": False, "error_code": code, "approval": "pending" if approval_pending else "denied", "approval_id": approval_id})
+                    return err(code, msg, details)
             else:
                 self._log("tool_call", {"tool": call.name, "action_class": spec.action_class, "ok": False, "error_code": "approval_required", "approval": "required"})
                 return err("approval_required", decision.reason, {"tool": call.name, "action_class": spec.action_class})
@@ -399,6 +501,8 @@ class ToolLoop:
             log_payload["error_code"] = res.get("error_code")
         if approved:
             log_payload["approval"] = "approved"
+        if approval_id:
+            log_payload["approval_id"] = approval_id
         # truncate any big output in result for observation? keep as is but log is safe
         self._log("tool_call", log_payload)
 
@@ -425,7 +529,6 @@ class ToolLoop:
                     # try raw name check
                     try:
                         raw = args[key]
-                        name = Path(raw).name
                         if is_sensitive_path(Path(self.ctx.workspace_root / raw), self.ctx.workspace_root):
                             return True
                     except Exception:
@@ -438,12 +541,27 @@ class ToolLoop:
                     return True
             except Exception:
                 pass
+        # apply_patch: checa caminhos no patch
+        if call.name == "apply_patch" and isinstance(args.get("patch"), str):
+            for line in args["patch"].splitlines():
+                if line.startswith("+++ ") or line.startswith("--- "):
+                    p = line[4:].strip()
+                    if p == "/dev/null":
+                        continue
+                    if p.startswith("a/") or p.startswith("b/"):
+                        p = p[2:]
+                    try:
+                        if is_sensitive_path(Path(self.ctx.workspace_root / p), self.ctx.workspace_root):
+                            return True
+                    except Exception:
+                        pass
         return False
 
     def _run_with_timeout(self, spec, call: ToolCallRequest, allow_sensitive_override: bool = False) -> dict[str, Any]:
         timeout = max(1, int(self.config.tool_timeout_seconds))
         ctx = self.ctx
-        if allow_sensitive_override or self.config.cancel_event is not None:
+        effective_cmd_timeout = min(max(1, int(self.ctx.command_timeout_seconds)), timeout)
+        if allow_sensitive_override or self.config.cancel_event is not None or effective_cmd_timeout != self.ctx.command_timeout_seconds:
             # shallow copy
             ctx = ToolContext(
                 workspace_root=self.ctx.workspace_root,
@@ -454,7 +572,7 @@ class ToolLoop:
                 max_search_files=self.ctx.max_search_files,
                 max_output_bytes=self.ctx.max_output_bytes,
                 max_file_bytes=self.ctx.max_file_bytes,
-                command_timeout_seconds=self.ctx.command_timeout_seconds,
+                command_timeout_seconds=effective_cmd_timeout,
                 allow_sensitive=self.ctx.allow_sensitive or allow_sensitive_override,
                 cancel_event=self.config.cancel_event,
             )

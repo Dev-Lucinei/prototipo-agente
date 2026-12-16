@@ -172,7 +172,7 @@ Modos (`--tool-mode`, padrão `approve_writes`):
 
 | Modo | A | B escrita | B execução (`run_command`) | C / sensível |
 |---|---|---|---|---|
-| `read_only` | auto | bloqueado | bloqueado | bloqueado |
+| `read_only` | auto | bloqueado | bloqueado | bloqueado (sensível sempre negado) |
 | `approve_writes` (padrão) | auto | aprovação | aprovação | aprovação |
 | `approve_exec` | auto | auto | aprovação | aprovação |
 | `full_access` | auto | auto | auto | aprovação |
@@ -206,9 +206,11 @@ invalidada.
 ### Tool loop
 
 - Tipos internos agnósticos de provedor (`ToolCallRequest`/observações/resultado).
-- Tool calling nativo quando o cérebro retorna `tool_calls` estruturadas;
-  fallback somente para envelope JSON estrito (`tool_call`/`tool_calls`).
-  Nunca infere chamada de texto livre.
+- Protocolo único oficial: `{"tool_calls":[{"name":"...","args":{...}}]}`.
+  O `OpenCodeBrain` não tem suporte nativo a tool_calls estruturadas nesta
+  integração (`opencode run --format json` textual); usa o envelope JSON estrito
+  como protocolo oficial. Resposta fora do envelope vira observação de erro
+  (nunca execução inferida). Formato legado `{"tool":...}` é rejeitado.
 - Chamada malformada/desconhecida/erro vira observação estruturada para o modelo.
 - Leituras classe A podem rodar em paralelo; escritas/execuções são sequenciais.
 - Limite de iterações (padrão 8): ao atingir, resultado `incomplete` (nunca `success`).

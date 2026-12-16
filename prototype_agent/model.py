@@ -243,6 +243,75 @@ class OpenCodeBrain:
             + f"Mensagem atual do usuário:\n{last_user}"
         )
 
+    def next_tool_response(self, messages: list[dict], tools_schema=None,
+                           session_key: str = "default", agent_name: str = "agente") -> dict:
+        """Retorna resposta de ferramenta via OpenCode usando protocolo de envelope JSON estrito.
+
+        Suporte nativo a tool_calls estruturadas do provedor: NÃO (esta integração usa
+        `opencode run --format json` textual). Protocolo oficial único: envelope JSON estrito
+        {"tool_calls":[{"name":"...","args":{...}}]}.
+        A resposta é validada pelo loop; texto fora do envelope vira observação de erro.
+        """
+        if shutil.which(self.binary) is None and not Path(self.binary).exists():
+            raise BrainUnavailable(
+                f"OpenCode não encontrado ({self.binary}). Instale o OpenCode ou "
+                "defina OPENCODE_BIN com o caminho do binário.")
+
+        prompt = self._prompt_for_tool_loop(messages, tools_schema=tools_schema, agent_name=agent_name)
+        last_error: BrainUnavailable | None = None
+        for model in self.models:
+            started = time.monotonic()
+            try:
+                text = self._run_text_prompt(prompt, model=model)
+            except BrainUnavailable as exc:
+                last_error = exc
+                continue
+            # devolve texto bruto; o ToolLoop valida o envelope estrito
+            self._log_attempt(session_key, model, "success", started)
+            return {"content": text}
+        raise last_error or BrainUnavailable("OpenCode indisponível")
+
+    def _prompt_for_tool_loop(self, messages: list[dict], tools_schema=None, agent_name: str = "agente") -> str:
+        lines = [
+            f"Você é o cérebro do agente {agent_name}.",
+            "Responda SOMENTE com um objeto JSON estrito no formato oficial:",
+            '{"tool_calls":[{"name":"NOME","args":{...}}]}',
+            "Não use texto livre. Não use o formato {\"tool\":...}.",
+            "Se houver observação de erro, corrija a chamada.",
+        ]
+        if tools_schema:
+            lines.append("")
+            lines.append("Ferramentas registradas (schema JSON):")
+            for t in tools_schema:
+                lines.append(f"- {t['name']} (classe {t.get('action_class','?')}): {t.get('description','')}")
+                lines.append(f"  schema: {json.dumps(t.get('input_schema',{}), ensure_ascii=False)}")
+        lines.append("")
+        lines.append("Conversa/observações:")
+        for m in messages:
+            role = m.get("role", "")
+            content = m.get("content", "")
+            lines.append(f"[{role}] {content}")
+        lines.append("")
+        lines.append("Responda agora apenas com o JSON do envelope tool_calls.")
+        return "\n".join(lines)
+
+    def _run_text_prompt(self, prompt: str, model: str | None = None) -> str:
+        command = self.build_command(prompt, opencode_session=None, model=model)
+        try:
+            completed = subprocess.run(
+                command, cwd=self.home_root, capture_output=True, text=True,
+                timeout=self.timeout, check=False)
+        except subprocess.TimeoutExpired as exc:
+            raise BrainUnavailable(f"OpenCode não respondeu em {self.timeout}s") from exc
+        text, _ = parse_opencode_events(completed.stdout)
+        error = parse_opencode_error(completed.stdout)
+        if error and not text:
+            raise BrainUnavailable(f"OpenCode retornou erro: {error}")
+        if completed.returncode != 0 and not text:
+            detail = (completed.stderr or completed.stdout).strip()[-500:]
+            raise BrainUnavailable(f"OpenCode falhou (exit {completed.returncode}): {detail}")
+        return text or completed.stdout.strip()
+
     def complete(self, system: str, messages: list[dict], agent_name: str,
                  session_key: str = "default") -> str:
         if shutil.which(self.binary) is None and not Path(self.binary).exists():
@@ -294,9 +363,92 @@ class MockBrain:
 
     name = "mock"
 
+    def __init__(self, agent_name: str = "Tamakoshi"):
+        self.agent_name = agent_name
+
+    def next_tool_response(self, messages: list[dict], tools_schema=None,
+                           session_key: str = "default", agent_name: str = "agente") -> dict:
+        """Retorna resposta de ferramenta via OpenCode usando protocolo de envelope JSON estrito.
+
+        Suporte nativo a tool_calls estruturadas do provedor: NÃO (esta integração usa
+        `opencode run --format json` textual). Protocolo oficial único: envelope JSON estrito
+        {"tool_calls":[{"name":"...","args":{...}}]}.
+        A resposta é validada pelo loop; texto fora do envelope vira observação de erro.
+        """
+        if shutil.which(self.binary) is None and not Path(self.binary).exists():
+            raise BrainUnavailable(
+                f"OpenCode não encontrado ({self.binary}). Instale o OpenCode ou "
+                "defina OPENCODE_BIN com o caminho do binário.")
+
+        prompt = self._prompt_for_tool_loop(messages, tools_schema=tools_schema, agent_name=agent_name)
+        last_error: BrainUnavailable | None = None
+        for model in self.models:
+            started = time.monotonic()
+            try:
+                text = self._run_text_prompt(prompt, model=model)
+            except BrainUnavailable as exc:
+                last_error = exc
+                continue
+            # devolve texto bruto; o ToolLoop valida o envelope estrito
+            self._log_attempt(session_key, model, "success", started)
+            return {"content": text}
+        raise last_error or BrainUnavailable("OpenCode indisponível")
+
+    def _prompt_for_tool_loop(self, messages: list[dict], tools_schema=None, agent_name: str = "agente") -> str:
+        lines = [
+            f"Você é o cérebro do agente {agent_name}.",
+            "Responda SOMENTE com um objeto JSON estrito no formato oficial:",
+            '{"tool_calls":[{"name":"NOME","args":{...}}]}',
+            "Não use texto livre. Não use o formato {\"tool\":...}.",
+            "Se houver observação de erro, corrija a chamada.",
+        ]
+        if tools_schema:
+            lines.append("")
+            lines.append("Ferramentas registradas (schema JSON):")
+            for t in tools_schema:
+                lines.append(f"- {t['name']} (classe {t.get('action_class','?')}): {t.get('description','')}")
+                lines.append(f"  schema: {json.dumps(t.get('input_schema',{}), ensure_ascii=False)}")
+        lines.append("")
+        lines.append("Conversa/observações:")
+        for m in messages:
+            role = m.get("role", "")
+            content = m.get("content", "")
+            lines.append(f"[{role}] {content}")
+        lines.append("")
+        lines.append("Responda agora apenas com o JSON do envelope tool_calls.")
+        return "\n".join(lines)
+
+    def _run_text_prompt(self, prompt: str, model: str | None = None) -> str:
+        command = self.build_command(prompt, opencode_session=None, model=model)
+        try:
+            completed = subprocess.run(
+                command, cwd=self.home_root, capture_output=True, text=True,
+                timeout=self.timeout, check=False)
+        except subprocess.TimeoutExpired as exc:
+            raise BrainUnavailable(f"OpenCode não respondeu em {self.timeout}s") from exc
+        text, _ = parse_opencode_events(completed.stdout)
+        error = parse_opencode_error(completed.stdout)
+        if error and not text:
+            raise BrainUnavailable(f"OpenCode retornou erro: {error}")
+        if completed.returncode != 0 and not text:
+            detail = (completed.stderr or completed.stdout).strip()[-500:]
+            raise BrainUnavailable(f"OpenCode falhou (exit {completed.returncode}): {detail}")
+        return text or completed.stdout.strip()
+
     def complete(self, system: str, messages: list[dict], agent_name: str,
                  session_key: str = "default") -> str:
         last_user = next((m["content"] for m in reversed(messages)
                           if m["role"] == "user"), "")
         return (f"Sou {agent_name} (mock de teste). Recebi: “{last_user}”. "
                 "No modo normal, quem responde é o OpenCode.")
+
+    def next_tool_response(self, messages: list[dict], tools_schema=None) -> dict:
+        # Compatibilidade com ToolLoop: responde com envelope oficial de submit_result.
+        last_user = ""
+        for m in reversed(messages):
+            if m.get("role") == "user":
+                last_user = str(m.get("content", ""))
+                break
+        summary = (f"Sou {self.agent_name} (mock de teste). Recebi: “{last_user}”. "
+                   "No modo normal, quem responde é o OpenCode.")
+        return {"tool_calls": [{"name": "submit_result", "args": {"status": "done", "summary": summary}}]}

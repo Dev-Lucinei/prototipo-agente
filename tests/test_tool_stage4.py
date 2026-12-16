@@ -33,7 +33,7 @@ class PolicyMatrixTests(unittest.TestCase):
             (ToolMode.READ_ONLY, "A", False, True, False),
             (ToolMode.READ_ONLY, "B", False, False, False),
             (ToolMode.READ_ONLY, "C", False, False, False),
-            (ToolMode.READ_ONLY, "A", True, False, True),  # sensitive escalates
+            (ToolMode.READ_ONLY, "A", True, False, False),  # sensitive always denied in read-only
             # approve-writes (default)
             (ToolMode.APPROVE_WRITES, "A", False, True, False),
             (ToolMode.APPROVE_WRITES, "B", False, False, True),

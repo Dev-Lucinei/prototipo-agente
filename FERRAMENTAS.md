@@ -289,3 +289,197 @@ Trecho real da saída:
 - Etapas 1-4 implementadas localmente.
 - Suíte canônica completa verde: `Ran 136 tests ... OK`.
 - Demo executada com sucesso.
+
+
+## Correção obrigatória (integração real) + achados de revisão
+
+### Causa-raiz
+- `OpenCodeBrain` não implementava `next_tool_response` e o `daemon.chat()` não passava pelo `ToolLoop` (ia direto para `brain.complete()`), então a camada de ferramentas não era usada no chat real.
+- O prompt anunciava formato inconsistente; o protocolo foi unificado.
+- Na sessão real só `muse.submit_result` estava exposta; a correção torna o tool loop o caminho real com ferramentas registradas.
+
+### Correção aplicada
+- **Protocolo único oficial**: `{"tool_calls":[{"name":"...","args":{...}}]}` (interno e envelope textual estrito). Formato legado `{"tool":...}` é rejeitado como `malformed_tool_call`. `submit_result` é entrega final única, validada pelo schema.
+- **Prompt gerado do registro real**: `build_tool_system_prompt()` anuncia apenas ferramentas registradas, com nome, classe, descrição e schema JSON.
+- **OpenCodeBrain.next_tool_response()** implementado (mecanismo real: `opencode run --format json`), recebendo mensagens+schemas e devolvendo conteúdo para validação estrita pelo loop. Suporte nativo a tool_calls estruturadas do provedor nesta integração: **NÃO** (CLI textual); protocolo oficial único é o envelope JSON estrito. Resposta fora do envelope vira observação de erro, nunca execução inferida.
+- **daemon.chat() integrado ao ToolLoop**: mensagens normais passam por loop (modelo pede ferramenta → valida → política/aprovação → executa → observação → continua → submit_result encerra). Slash-commands locais preservados. Aprovação negada/expirada/invalidada vira observação estruturada sem efeito colateral e sem derrubar sessão. Aprovações pendentes do daemon são o mecanismo real (`_make_tool_approver`, approval_id, ação exata, fingerprint/hash; reuso por fingerprint aprovado).
+- **MockBrain.next_tool_response()** compatível com o loop (retorna envelope oficial), preservando compatibilidade dos testes.
+
+### Achados da revisão independente corrigidos (com regressão)
+1. Read-only nega acesso sensível sempre (mesmo com aprovação).
+2. Fingerprint de aprovação inclui hash do patch e dos arquivos-alvo (apply_patch); mudança invalida.
+3. Patch tocando arquivo sensível detectado como sensível (exige aprovação classe C).
+4. `list_files`/`find_files` omitem sensíveis (exceto `.env.example`).
+5. Newline final preservada (write/edit/patch não forçam newline).
+6. `Path` importado em `tool_loop.py`; invalidação por hash funciona de fato.
+7. Escrita sensível em read-only negada.
+8. `git_diff` redação de diffs de arquivos sensíveis.
+9. `argv`/`summary` mascarados no log de auditoria (sem segredo/conteúdo cru).
+10. Modos com hífen aceitos (`read-only`, `approve-writes`, `approve-exec`, `full-access`).
+11. Timeout efetivo do comando limitado pelo timeout da ferramenta.
+
+### Testes
+- Suíte canônica: `Ran 148 tests ... OK` (inclui 11 regressões + 1 aceite integração 14 itens + 136 anteriores, com ajuste do caso read-only sensível conforme achado 1).
+
+### Demonstração ponta a ponta real (saída)
+
+Comando: `python3 scripts/demo_e2e_toolloop.py`
+
+```text
+
+=== list_files ===
+{
+  "ok": true,
+  "data": {
+    "entries": [
+      {
+        "path": "base.txt",
+        "type": "file",
+        "size": 5
+      }
+    ],
+    "truncated": false,
+    "root": "."
+  }
+}
+
+=== git_status ===
+{
+  "ok": true,
+  "data": {
+    "stdout": "## master\n",
+    "exit_code": 0,
+    "truncated": false
+  }
+}
+
+=== loop write/edit (com aprovação) ===
+{
+  "status": "done",
+  "summary": "arquivo criado e editado",
+  "iterations": 3,
+  "submitted": true
+}
+
+=== conteúdo final nota_tmp.txt ===
+rascunho revisado
+
+
+=== aprovações registradas (write/edit) ===
+[
+  {
+    "tool": "write_file",
+    "action_class": "B",
+    "path": "nota_tmp.txt",
+    "argv": null,
+    "cwd": null,
+    "args_summary": {
+      "path": "nota_tmp.txt",
+      "content": {
+        "len": 9,
+        "sha256": "fba8845c1bfd19f0"
+      }
+    },
+    "fingerprint": {
+      "tool": "write_file",
+      "paths": [
+        {
+          "arg": "path",
+          "path": "nota_tmp.txt",
+          "hash": null
+        }
+      ]
+    }
+  },
+  {
+    "tool": "edit_file",
+    "action_class": "B",
+    "path": "nota_tmp.txt",
+    "argv": null,
+    "cwd": null,
+    "args_summary": {
+      "path": "nota_tmp.txt",
+      "old_string": {
+        "len": 8,
+        "sha256": "ea777311d5eefecc"
+      },
+      "new_string": {
+        "len": 17,
+        "sha256": "677941ff6c6fd7d8"
+      }
+    },
+    "fingerprint": {
+      "tool": "edit_file",
+      "paths": [
+        {
+          "arg": "path",
+          "path": "nota_tmp.txt",
+          "hash": "fba8845c1bfd19f0f7233da5ced51035906731d612c813d649c9e9571e32d8c6"
+        }
+      ]
+    }
+  }
+]
+
+=== loop delete (com aprovação) ===
+{
+  "status": "done",
+  "summary": "arquivo removido",
+  "submitted": true
+}
+
+=== arquivo removido existe? ===
+false
+
+=== daemon pending approvals ===
+[
+  {
+    "approval_id": "apr-1877309b67",
+    "action": "write_file",
+    "action_class": "B",
+    "tool": "write_file",
+    "args_summary": {
+      "path": "via_daemon.txt",
+      "content": {
+        "len": 1,
+        "sha256": "2d711642b726b044"
+      }
+    },
+    "path": "via_daemon.txt",
+    "command": null,
+    "argv": null,
+    "cwd": null,
+    "reason": "classe B requer aprovação explícita no modo approve-writes",
+    "sensitive": false,
+    "fingerprint": {
+      "tool": "write_file",
+      "paths": [
+        {
+          "arg": "path",
+          "path": "via_daemon.txt",
+          "hash": null
+        }
+      ]
+    },
+    "session_id": "demo",
+    "created_at": "2026-12-16T04:40:02+00:00",
+    "approved": false
+  }
+]
+
+=== approve() ===
+{
+  "approved": true,
+  "approval_id": "apr-1877309b67"
+}
+
+=== após aprovação re-run ===
+{
+  "status": "done",
+  "summary": "criado após aprovação",
+  "file_exists": true
+}
+
+=== DEMO E2E OK ===
+
+```

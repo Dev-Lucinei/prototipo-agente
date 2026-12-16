@@ -468,12 +468,13 @@ def _tool_list_files(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
         kept_dirs = []
         for d in sorted(dirnames):
             full = dirpath_p / d
-            rel = _rel(full, root)
             if d == ".git":
                 continue
             if _check_symlink_escape(full, root):
                 continue
             if is_gitignored(full, root):
+                continue
+            if is_sensitive_path(full, root) and not ctx.allow_sensitive:
                 continue
             kept_dirs.append(d)
         dirnames[:] = kept_dirs
@@ -482,6 +483,8 @@ def _tool_list_files(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
             if _check_symlink_escape(full, root):
                 continue
             if is_gitignored(full, root):
+                continue
+            if is_sensitive_path(full, root) and not ctx.allow_sensitive:
                 continue
             if is_probably_binary(full):
                 continue
@@ -709,12 +712,16 @@ def _tool_find_files(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
             full = dirpath_p / d
             if d == ".git" or _check_symlink_escape(full, root) or is_gitignored(full, root):
                 continue
+            if is_sensitive_path(full, root) and not ctx.allow_sensitive:
+                continue
             kept.append(d)
         dirnames[:] = kept
         for name in sorted(filenames):
             full = dirpath_p / name
             rel = _rel(full, root)
             if _check_symlink_escape(full, root) or is_gitignored(full, root):
+                continue
+            if is_sensitive_path(full, root) and not ctx.allow_sensitive:
                 continue
             if is_probably_binary(full):
                 continue
@@ -728,6 +735,36 @@ def _tool_find_files(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
             break
     found.sort()
     return ok({"files": found, "truncated": truncated})
+
+
+def _redact_sensitive_diff(text: str, root: Path) -> str:
+    "Remove seções de diff de arquivos sensíveis."
+    if not text:
+        return text
+    lines = text.splitlines(keepends=True)
+    out = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if line.startswith("diff --git "):
+            # extract paths
+            m = re.match(r"^diff --git a/(.+) b/(.+)$", line.rstrip("\n"))
+            sensitive = False
+            if m:
+                for p in (m.group(1), m.group(2)):
+                    if is_sensitive_path((root / p), root):
+                        sensitive = True
+                        break
+            if sensitive:
+                # skip until next diff header
+                out.append("diff --git [REDACTED SENSITIVE]\n")
+                i += 1
+                while i < len(lines) and not lines[i].startswith("diff --git "):
+                    i += 1
+                continue
+        out.append(line)
+        i += 1
+    return "".join(out)
 
 
 def _git_cmd(ctx: ToolContext, args: list[str], timeout: int = 30) -> dict[str, Any]:
@@ -759,6 +796,8 @@ def _git_cmd(ctx: ToolContext, args: list[str], timeout: int = 30) -> dict[str, 
     combined = out
     if err_out.strip():
         combined = (out + ("\n" if out and not out.endswith("\n") else "") + err_out)
+    # redacta diffs de arquivos sensíveis
+    combined = _redact_sensitive_diff(combined, root)
     truncated = False
     maxb = ctx.max_output_bytes
     if len(combined.encode("utf-8")) > maxb:
@@ -1243,26 +1282,49 @@ def _apply_hunks(original: str, hunks: list[_Hunk]) -> str:
     # build a mutable list of line contents (without nl)
     cur = [strip_nl(l) for l in orig_lines]
     had_final_nl = original.endswith("\n") or original.endswith("\r\n")
-    # but easier to track via splitlines and reconstruct
+    final_nl = had_final_nl
     offset = 0
     for hunk in hunks:
-        # determine expected slice
         idx = hunk.old_start - 1 + offset
-        # collect expected/old and new from hunk lines (ignore no-newline marker for matching)
         old_lines = []
         new_lines = []
+        # track whether this hunk affects the final line and no-newline markers
+        old_side_no_nl = False
+        new_side_no_nl = False
+        last_old_seen = False
+        last_new_seen = False
+        # first pass: collect
+        parsed = []
         for hl in hunk.lines:
             if hl.startswith("\\ No newline at end of file"):
+                parsed.append(("marker", hl))
                 continue
             prefix = hl[:1]
             content = hl[1:]
-            if prefix == " ":
+            parsed.append((prefix, content))
+        # compute old/new lists and marker meaning
+        for j, (kind, content) in enumerate(parsed):
+            if kind == "marker":
+                # marker refers to previous line
+                # find previous non-marker
+                prev = None
+                for k in range(j - 1, -1, -1):
+                    if parsed[k][0] != "marker":
+                        prev = parsed[k][0]
+                        break
+                if prev in ("-", " "):
+                    old_side_no_nl = True
+                if prev in ("+", " "):
+                    new_side_no_nl = True
+                continue
+            if kind == " ":
                 old_lines.append(content)
                 new_lines.append(content)
-            elif prefix == "-":
+            elif kind == "-":
                 old_lines.append(content)
-            elif prefix == "+":
+            elif kind == "+":
                 new_lines.append(content)
+
         # verify
         actual = cur[idx:idx + len(old_lines)]
         if actual != old_lines:
@@ -1271,30 +1333,23 @@ def _apply_hunks(original: str, hunks: list[_Hunk]) -> str:
                 "expected": old_lines[:5],
                 "actual": actual[:5],
             })
+        # determine if this hunk touches EOF
+        touches_eof = (hunk.old_start - 1 + len(old_lines) == len(cur))
         cur[idx:idx + len(old_lines)] = new_lines
         offset += len(new_lines) - len(old_lines)
-    # reconstruct; preserve original final newline behavior when possible
+        if touches_eof:
+            # if new side ended with no-newline marker, no final nl
+            # if old side had no-newline marker but new side doesn't, add nl
+            if new_side_no_nl:
+                final_nl = False
+            elif old_side_no_nl and not new_side_no_nl:
+                final_nl = True
+            # otherwise preserve existing final_nl
+
     if not cur:
         return ""
-    # decide final newline: if patch touched last line via no-newline marker, honor it
-    # Simple approach: use '\n' line endings, preserve final newline if original had it unless patch indicates otherwise
-    # Check last hunk for no-newline marker
-    last_marker = None
-    for hunk in hunks:
-        for hl in hunk.lines:
-            if hl.startswith("\\ No newline at end of file"):
-                # if marker appears after '+' lines at end, means no newline
-                last_marker = "no"
-    # default: keep final newline if original had one
     result = "\n".join(cur)
-    if last_marker == "no":
-        return result
-    # if original had final newline or result is non-empty, add newline
-    if had_final_nl or original == "":
-        result = result + "\n"
-    else:
-        # original had no final newline
-        # if we ended up adding lines, keep no-final-newline only if marker said so; otherwise default to newline
+    if final_nl:
         result = result + "\n"
     return result
 

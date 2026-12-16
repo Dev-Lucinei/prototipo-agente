@@ -146,8 +146,13 @@ def _coerce_tool_mode(mode):
     if isinstance(mode, ToolMode):
         return mode
     if isinstance(mode, str):
+        # aceitar nomes documentados com hífen ou underscore
+        normalized = mode.strip().lower().replace("-", "_")
+        for m in ToolMode:
+            if m.value == normalized:
+                return m
         try:
-            return ToolMode(mode)
+            return ToolMode(normalized)
         except ValueError:
             return None
     return None
@@ -198,7 +203,18 @@ def evaluate_tool_call(
             )
 
     # Sensitive access is always class C with explicit approval.
+    # Nunca em read-only (nenhum modo burla sensíveis).
     if sensitive:
+        if mode_obj == ToolMode.READ_ONLY:
+            return PolicyDecision(
+                action=tool_name,
+                action_class=ActionClass.C,
+                allowed=False,
+                requires_approval=False,
+                reason="modo read-only bloqueia acesso a caminho sensível",
+                command=command,
+                detail=detail,
+            )
         if approved:
             return PolicyDecision(
                 action=tool_name,
