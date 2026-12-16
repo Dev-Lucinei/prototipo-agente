@@ -19,9 +19,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--allow-shell", action="store_true",
                         help="habilita /shell com lista de comandos permitidos")
     parser.add_argument("--tool-mode",
-                        choices=["read_only", "approve_writes", "approve_exec", "full_access"],
-                        default="approve_writes",
-                        help="modo de permissão das ferramentas (padrão: approve_writes)")
+                        choices=["read-only", "approve-writes", "approve-exec", "full-access",
+                                 "read_only", "approve_writes", "approve_exec", "full_access"],
+                        default="approve-writes",
+                        help="modo de permissão das ferramentas (padrão: approve-writes)")
     sub = parser.add_subparsers(dest="command", required=True)
     serve_parser = sub.add_parser("serve", help="sobe chat web + API local")
     serve_parser.add_argument("--host", default="127.0.0.1")
@@ -45,6 +46,8 @@ def main(argv: list[str] | None = None) -> int:
     cleanup.add_argument("--session", default="default",
                          help="id de sessão ativa a proteger (padrão: default)")
     args = parser.parse_args(argv)
+    # Nomes documentados usam hífen; internamente o enum usa underscore.
+    args.tool_mode = args.tool_mode.replace("-", "_")
 
     home = Path(args.home)
     brain = MockBrain() if args.brain == "mock" else OpenCodeBrain(home)
@@ -67,6 +70,12 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(report, ensure_ascii=False, indent=2))
     elif args.command == "tool-task":
+        # mock não deve fingir conclusão sem efeito verificável
+        if args.brain == "mock":
+            # O MockBrain só executa tarefas de escrita determinísticas (WRITE_FILE ...).
+            # Para qualquer outra tarefa, ele próprio retorna blocked declarado.
+            # Modo approve_writes/full_access: o mock dirige o loop de verdade.
+            pass
         result = daemon.run_tool_task(
             args.message,
             mode=args.tool_mode,
