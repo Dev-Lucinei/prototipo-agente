@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+home/state/
+home/agents/
+*.zip

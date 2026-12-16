@@ -1,0 +1,290 @@
+"""Cérebro do sistema: OpenCode.
+
+O daemon coordena identidade, memória, sessões e canais; quem pensa e
+executa o loop de agente é o OpenCode, chamado de forma não interativa:
+
+    opencode run --format json [--model provider/model] [--agent nome] <prompt>
+
+A continuidade é mantida mapeando a sessão do protótipo para o
+sessionID devolvido pelo OpenCode e reutilizando `--session <id>`.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+class BrainUnavailable(RuntimeError):
+    pass
+
+
+def resolve_opencode_binary(explicit: str | None = None) -> str:
+    """OPENCODE_BIN > PATH > instalação típica em ~/.opencode/bin."""
+    if explicit:
+        return explicit
+    from_env = os.environ.get("OPENCODE_BIN")
+    if from_env:
+        return from_env
+    found = shutil.which("opencode")
+    if found:
+        return found
+    typical = Path.home() / ".opencode" / "bin" / "opencode"
+    return str(typical) if typical.exists() else "opencode"
+
+
+def _run_capture(command: list[str], timeout: int = 30) -> subprocess.CompletedProcess:
+    return subprocess.run(command, capture_output=True, text=True,
+                          timeout=timeout, check=False)
+
+
+def doctor(binary: str | None = None) -> dict:
+    """Diagnóstico do cérebro: instalação, versão, modelos free e autenticação."""
+    resolved = resolve_opencode_binary(binary)
+    installed = shutil.which(resolved) is not None or Path(resolved).exists()
+    report = {
+        "binary": resolved,
+        "installed": installed,
+        "version": None,
+        "free_models": [],
+        "authenticated": False,
+        "ready": False,
+    }
+    if not installed:
+        return report
+    try:
+        version = _run_capture([resolved, "--version"])
+        report["version"] = version.stdout.strip() or None
+        models = _run_capture([resolved, "models"])
+        report["free_models"] = [
+            line.strip() for line in models.stdout.splitlines()
+            if line.strip().endswith("-free")]
+        auth = _run_capture([resolved, "auth", "list"])
+        auth_text = (auth.stdout + auth.stderr).strip()
+        report["authenticated"] = bool(auth_text) and \
+            "No authenticated integrations" not in auth_text
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        report["error"] = str(exc)
+    report["ready"] = bool(report["installed"] and report["authenticated"]
+                           and report["free_models"])
+    return report
+
+
+def parse_opencode_events(stdout: str) -> tuple[str, str | None]:
+    """Extrai texto e sessionID dos eventos JSONL de `opencode run`."""
+    texts: list[str] = []
+    session_id: str | None = None
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        session_id = event.get("sessionID") or event.get("sessionId") or session_id
+        part = event.get("part") or {}
+        if event.get("type") == "text":
+            text = part.get("text") or event.get("text") or ""
+            if text:
+                texts.append(text)
+        elif part.get("type") == "text" and part.get("text"):
+            texts.append(part["text"])
+    return "\n".join(texts).strip(), session_id
+
+
+def parse_opencode_error(stdout: str) -> str | None:
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if event.get("type") == "error":
+            error = event.get("error") or {}
+            if isinstance(error, dict):
+                return str(error.get("message") or error.get("name") or error)
+            return str(error)
+    return None
+
+
+class OpenCodeBrain:
+    name = "opencode"
+
+    def __init__(self, home_root: Path, binary: str | None = None,
+                 model: str | None = None, agent: str | None = None,
+                 attach_url: str | None = None, standalone: bool = False,
+                 auto_permissions: bool = False, timeout: int = 300,
+                 models: list[str] | None = None) -> None:
+        self.home_root = Path(home_root)
+        self.binary = resolve_opencode_binary(binary)
+        self.model = model or os.environ.get("OPENCODE_MODEL") or None
+        env_models = [m.strip() for m in
+                      os.environ.get("OPENCODE_MODELS", "").split(",") if m.strip()]
+        self.models = models or env_models or \
+            ([self.model] if self.model else [None])
+        self.agent = agent or os.environ.get("OPENCODE_AGENT") or None
+        self.attach_url = attach_url or os.environ.get("OPENCODE_SERVER_URL") \
+            or os.environ.get("OPENCODE_ATTACH_URL") or None
+        self.standalone = standalone or os.environ.get("OPENCODE_STANDALONE") == "1"
+        self.auto_permissions = auto_permissions or os.environ.get("OPENCODE_AUTO") == "1"
+        self.timeout = timeout
+
+    @property
+    def log_path(self) -> Path:
+        return self.home_root / "state" / "brain-log.jsonl"
+
+    def _log_attempt(self, session_key: str, model: str | None,
+                     outcome: str, started: float,
+                     error: str | None = None) -> None:
+        """Registra a tentativa para auditoria, sem conteúdo da conversa."""
+        entry = {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "session_key": session_key,
+            "model": model,
+            "outcome": outcome,
+            "duration_ms": int((time.monotonic() - started) * 1000),
+        }
+        if error:
+            entry["error"] = error[:200]
+        try:
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.log_path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except OSError:
+            pass  # auditoria nunca derruba a conversa
+
+    def audit_summary(self) -> dict:
+        """Contagem de tentativas por desfecho e por modelo."""
+        summary: dict = {"attempts": 0, "by_outcome": {}, "by_model": {}}
+        if not self.log_path.exists():
+            return summary
+        for line in self.log_path.read_text(encoding="utf-8").splitlines():
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            summary["attempts"] += 1
+            outcome = entry.get("outcome", "unknown")
+            summary["by_outcome"][outcome] = \
+                summary["by_outcome"].get(outcome, 0) + 1
+            per_model = summary["by_model"].setdefault(
+                entry.get("model") or "(padrão)", {})
+            per_model[outcome] = per_model.get(outcome, 0) + 1
+        return summary
+
+    @property
+    def mapping_path(self) -> Path:
+        return self.home_root / "state" / "opencode-sessions.json"
+
+    def _mapping(self) -> dict:
+        if not self.mapping_path.exists():
+            return {}
+        try:
+            return json.loads(self.mapping_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            return {}
+
+    def _save_mapping(self, session_key: str, opencode_session: str) -> None:
+        mapping = self._mapping()
+        mapping[session_key] = opencode_session
+        self.mapping_path.parent.mkdir(parents=True, exist_ok=True)
+        self.mapping_path.write_text(
+            json.dumps(mapping, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def build_command(self, prompt: str, opencode_session: str | None,
+                      model: str | None = None) -> list[str]:
+        command = [self.binary, "run", "--format", "json"]
+        chosen = model if model is not None else self.model
+        if chosen:
+            command += ["--model", chosen]
+        if self.agent:
+            command += ["--agent", self.agent]
+        if self.attach_url:
+            command += ["--server", self.attach_url]
+        if self.standalone:
+            command.append("--standalone")
+        if self.auto_permissions:
+            command.append("--auto")
+        if opencode_session:
+            command += ["--session", opencode_session]
+        command.append(prompt)
+        return command
+
+    def _prompt(self, system: str, messages: list[dict], continuing: bool) -> str:
+        last_user = next((m["content"] for m in reversed(messages)
+                          if m["role"] == "user"), "")
+        if continuing:
+            return last_user
+        history = "\n".join(f"{m['role']}: {m['content']}" for m in messages[:-1])
+        return (
+            "Você é o cérebro deste agente pessoal. Siga o contexto abaixo, "
+            "na ordem de precedência apresentada.\n\n"
+            f"{system}\n\n"
+            + (f"Histórico anterior:\n{history}\n\n" if history else "")
+            + f"Mensagem atual do usuário:\n{last_user}"
+        )
+
+    def complete(self, system: str, messages: list[dict], agent_name: str,
+                 session_key: str = "default") -> str:
+        if shutil.which(self.binary) is None and not Path(self.binary).exists():
+            raise BrainUnavailable(
+                f"OpenCode não encontrado ({self.binary}). Instale o OpenCode ou "
+                "defina OPENCODE_BIN com o caminho do binário, por exemplo "
+                "~/.opencode/bin/opencode.")
+        opencode_session = self._mapping().get(session_key)
+        prompt = self._prompt(system, messages, continuing=bool(opencode_session))
+        last_error: BrainUnavailable | None = None
+        for model in self.models:
+            try:
+                return self._complete_once(
+                    prompt, opencode_session, session_key, model)
+            except BrainUnavailable as exc:
+                last_error = exc
+        raise last_error or BrainUnavailable("OpenCode indisponível")
+
+    def _complete_once(self, prompt: str, opencode_session: str | None,
+                       session_key: str, model: str | None) -> str:
+        command = self.build_command(prompt, opencode_session, model=model)
+        started = time.monotonic()
+        try:
+            completed = subprocess.run(
+                command, cwd=self.home_root, capture_output=True, text=True,
+                timeout=self.timeout, check=False)
+        except subprocess.TimeoutExpired as exc:
+            self._log_attempt(session_key, model, "timeout", started)
+            raise BrainUnavailable(
+                f"OpenCode não respondeu em {self.timeout}s"
+                + (f" (modelo {model})" if model else "")) from exc
+        text, new_session = parse_opencode_events(completed.stdout)
+        error = parse_opencode_error(completed.stdout)
+        if error and not text:
+            self._log_attempt(session_key, model, "error", started, error)
+            raise BrainUnavailable(f"OpenCode retornou erro: {error}")
+        if completed.returncode != 0 and not text:
+            detail = (completed.stderr or completed.stdout).strip()[-500:]
+            self._log_attempt(session_key, model, "error", started, detail)
+            raise BrainUnavailable(f"OpenCode falhou (exit {completed.returncode}): {detail}")
+        if new_session:
+            self._save_mapping(session_key, new_session)
+        self._log_attempt(session_key, model, "success", started)
+        return text or completed.stdout.strip()
+
+
+class MockBrain:
+    """Cérebro falso só para testes e demonstração offline."""
+
+    name = "mock"
+
+    def complete(self, system: str, messages: list[dict], agent_name: str,
+                 session_key: str = "default") -> str:
+        last_user = next((m["content"] for m in reversed(messages)
+                          if m["role"] == "user"), "")
+        return (f"Sou {agent_name} (mock de teste). Recebi: “{last_user}”. "
+                "No modo normal, quem responde é o OpenCode.")
