@@ -18,7 +18,7 @@ from .events import EventLog
 from .executor import CommandDenied, Executor
 from .model import BrainUnavailable, MockBrain, OpenCodeBrain
 from .policy import PolicyGate, evaluate_action, DEFAULT_TOOL_MODE, ToolMode
-from .tool_loop import ToolLoop, ToolLoopConfig
+from .tool_loop import ToolLoop, ToolLoopConfig, _args_summary
 from .tools import ToolContext, build_default_registry
 
 UI = """<!doctype html><html lang="pt-BR"><meta charset="utf-8">
@@ -77,16 +77,57 @@ class AgentDaemon:
     def _policy_log_path(self) -> Path:
         return self.home.root / "state" / "policy-decisions.jsonl"
 
+    def _sanitize_audit_value(self, key: str, value):
+        """Mascara campos sensíveis antes de persistir em auditoria."""
+        if value is None:
+            return None
+        if key in {"command", "cmd"} and isinstance(value, str):
+            import hashlib
+            return {"len": len(value), "sha256": hashlib.sha256(value.encode("utf-8", errors="replace")).hexdigest()[:16]}
+        if key == "argv" and isinstance(value, list):
+            safe = []
+            for item in value[:8]:
+                if not isinstance(item, str):
+                    safe.append(type(item).__name__)
+                    continue
+                if any(x in item.lower() for x in ("token", "secret", "password", "passwd", "key=", "authorization", "bearer")) or len(item) > 80:
+                    import hashlib
+                    safe.append({"redacted": True, "len": len(item), "sha256": hashlib.sha256(item.encode("utf-8", errors="replace")).hexdigest()[:12]})
+                else:
+                    safe.append(item)
+            if len(value) > 8:
+                safe.append(f"...(+{len(value)-8})")
+            return safe
+        if key == "args" and isinstance(value, dict):
+            return _args_summary(value)
+        if key == "args_summary" and isinstance(value, dict):
+            return _args_summary(value)
+        if isinstance(value, str) and len(value) > 500:
+            return value[:500] + f"...(+{len(value)-500})"
+        return value
+
+    def _sanitize_audit_record(self, record: dict) -> dict:
+        out = {}
+        for k, v in record.items():
+            if k in ("command", "argv", "args", "args_summary", "patch", "content", "stdout", "stderr"):
+                out[k] = self._sanitize_audit_value(k, v)
+            elif isinstance(v, dict):
+                out[k] = {kk: (self._sanitize_audit_value(kk, vv) if kk in ("command","argv","args","args_summary","patch","content") else vv) for kk, vv in v.items()}
+            else:
+                out[k] = v
+        return out
+
     def _log_policy_decision(self, record: dict) -> None:
         record = {"ts": utcnow(), **record}
+        safe = self._sanitize_audit_record(record)
         try:
             self._policy_log_path().parent.mkdir(parents=True, exist_ok=True)
             with self._policy_log_path().open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+                fh.write(json.dumps(safe, ensure_ascii=False) + "\n")
         except OSError:
             pass  # auditoria nunca derruba a conversa
         try:
-            self.event_log.append("policy_decision", dict(record))
+            self.event_log.append("policy_decision", dict(safe))
         except Exception:
             pass
 
@@ -128,10 +169,10 @@ class AgentDaemon:
                 "action": req.get("tool"),
                 "action_class": req.get("action_class"),
                 "tool": req.get("tool"),
-                "args_summary": req.get("args_summary"),
+                "args_summary": self._sanitize_audit_value("args_summary", req.get("args_summary") or {}),
                 "path": req.get("path"),
-                "command": req.get("command"),
-                "argv": req.get("argv"),
+                "command": self._sanitize_audit_value("command", req.get("command")) if req.get("command") else None,
+                "argv": self._sanitize_audit_value("argv", req.get("argv")) if req.get("argv") else None,
                 "cwd": req.get("cwd"),
                 "reason": req.get("reason"),
                 "sensitive": req.get("sensitive"),
@@ -199,9 +240,12 @@ class AgentDaemon:
                 "created_at": utcnow(),
                 "approved": False,
             }
-            self._pending_approvals[approval_id] = pending
+            # persiste versão sanitizada (não vaza comando bruto em memória/log)
+            safe_pending = dict(pending)
+            safe_pending["command"] = self._sanitize_audit_value("command", pending.get("command"))
+            self._pending_approvals[approval_id] = safe_pending
             self._log_policy_decision({
-                **decision.to_record(),
+                **self._sanitize_audit_record(decision.to_record()),
                 "decision": "blocked",
                 "approval_id": approval_id,
                 "session_id": session.session_id,
@@ -214,7 +258,7 @@ class AgentDaemon:
 
         # Decisão permitida (A/B, ou C com aprovação explícita)
         log_record = {
-            **decision.to_record(),
+            **self._sanitize_audit_record(decision.to_record()),
             "decision": "allowed_by_approval" if (approved and decision.action_class.value == "C") else "allowed",
             "session_id": session.session_id,
         }
@@ -348,6 +392,167 @@ class AgentDaemon:
             "text": result.text,
         }
 
+    def call_tool(self, name: str, args: dict | None = None, *, session_id: str = "default",
+                  approved_id: str | None = None) -> dict:
+        """Chama uma ferramenta diretamente com política/aprovação/auditoria.
+
+        Retorna envelope ok/data ou ok:false/error_code/message/details.
+        Não executa efeito colateral quando bloqueado/negado.
+        """
+        from .policy import evaluate_tool_call
+        from .tools import is_sensitive_path, resolve_workspace_path
+        from .tool_loop import _args_summary, _approval_fingerprint, _hash_file
+
+        args = args or {}
+        if not isinstance(args, dict):
+            return {"ok": False, "error_code": "invalid_args", "message": "args deve ser um objeto", "details": {"name": name}}
+        spec = self.tool_registry.get(name)
+        if spec is None:
+            res = {"ok": False, "error_code": "unknown_tool", "message": f"ferramenta desconhecida: {name}", "details": {"name": name}}
+            try: self.event_log.append("tool_call", {"tool": name, "ok": False, "error_code": "unknown_tool", "session_id": session_id})
+            except Exception: pass
+            return res
+
+        # valida args antes de policy/execução
+        from .tools import _validate_args
+        val_error = _validate_args(spec.schema, args)
+        if val_error:
+            res = {"ok": False, "error_code": "invalid_args", "message": val_error, "details": {"name": name}}
+            try: self.event_log.append("tool_call", {"tool": name, "action_class": spec.action_class, "ok": False, "error_code": "invalid_args", "session_id": session_id})
+            except Exception: pass
+            return res
+
+        ctx = ToolContext(workspace_root=self.home.root / "workspace")
+        # detecta sensibilidade (mesma heurística do ToolLoop)
+        sensitive = False
+        for key in ("path", "src", "dst", "cwd"):
+            v = args.get(key)
+            if isinstance(v, str):
+                try:
+                    p = resolve_workspace_path(v, ctx, for_write=False, allow_sensitive=True)
+                    if is_sensitive_path(p, ctx.workspace_root):
+                        sensitive = True
+                        break
+                except Exception:
+                    try:
+                        if is_sensitive_path(Path(ctx.workspace_root / v), ctx.workspace_root):
+                            sensitive = True
+                            break
+                    except Exception:
+                        pass
+        if not sensitive and name == "apply_patch" and isinstance(args.get("patch"), str):
+            for line in args["patch"].splitlines():
+                if line.startswith("+++ ") or line.startswith("--- "):
+                    p = line[4:].strip()
+                    if p == "/dev/null":
+                        continue
+                    if p.startswith("a/") or p.startswith("b/"):
+                        p = p[2:]
+                    try:
+                        if is_sensitive_path(Path(ctx.workspace_root / p), ctx.workspace_root):
+                            sensitive = True
+                            break
+                    except Exception:
+                        pass
+
+        fingerprint = _approval_fingerprint(name, args, ctx)
+        approved = bool(approved_id and approved_id in self._approved_ids)
+        decision = evaluate_tool_call(name, spec.action_class, self.tool_mode, sensitive=sensitive, approved=approved)
+
+        if decision.requires_approval and not decision.allowed:
+            # cria pending approval real
+            import uuid as _uuid
+            approval_id = "apr-" + _uuid.uuid4().hex[:10]
+            pending = {
+                "approval_id": approval_id,
+                "action": name,
+                "action_class": spec.action_class,
+                "tool": name,
+                "args_summary": _args_summary(args),
+                "path": args.get("path"),
+                "command": self._sanitize_audit_value("command", args.get("command")) if args.get("command") else None,
+                "argv": self._sanitize_audit_value("argv", args.get("argv")) if args.get("argv") else None,
+                "cwd": args.get("cwd"),
+                "reason": decision.reason,
+                "sensitive": sensitive,
+                "fingerprint": fingerprint,
+                "session_id": session_id,
+                "created_at": utcnow(),
+                "approved": False,
+            }
+            self._pending_approvals[approval_id] = pending
+            self._log_policy_decision({
+                "action": name,
+                "action_class": spec.action_class,
+                "decision": "pending",
+                "approval_id": approval_id,
+                "reason": decision.reason,
+                "session_id": session_id,
+            })
+            try:
+                self.event_log.append("tool_call", {"tool": name, "action_class": spec.action_class, "ok": False, "error_code": "approval_required", "approval": "pending", "approval_id": approval_id, "session_id": session_id})
+            except Exception:
+                pass
+            return {"ok": False, "error_code": "approval_required", "message": decision.reason,
+                    "details": {"tool": name, "action_class": spec.action_class, "approval_id": approval_id, "fingerprint": fingerprint, "args_summary": _args_summary(args)}}
+
+        if not decision.allowed:
+            try:
+                self.event_log.append("tool_call", {"tool": name, "action_class": spec.action_class, "ok": False, "error_code": "policy_denied", "session_id": session_id})
+            except Exception:
+                pass
+            return {"ok": False, "error_code": "policy_denied", "message": decision.reason,
+                    "details": {"tool": name, "action_class": spec.action_class}}
+
+        # aprovação concedida: revalida fingerprint antes de executar
+        if approved:
+            item = self._pending_approvals.get(approved_id)
+            if item and item.get("fingerprint") and item.get("fingerprint") != fingerprint:
+                try:
+                    self.event_log.append("tool_call", {"tool": name, "action_class": spec.action_class, "ok": False, "error_code": "approval_invalidated", "approval_id": approved_id, "session_id": session_id})
+                except Exception:
+                    pass
+                return {"ok": False, "error_code": "approval_invalidated", "message": "aprovação invalidada: alvo mudou entre aprovação e execução",
+                        "details": {"tool": name, "approval_id": approved_id}}
+
+        # execução
+        exec_ctx = ctx
+        if approved and sensitive:
+            exec_ctx = ToolContext(
+                workspace_root=ctx.workspace_root,
+                max_read_lines=ctx.max_read_lines, max_read_bytes=ctx.max_read_bytes,
+                max_list_entries=ctx.max_list_entries, max_search_matches=ctx.max_search_matches,
+                max_search_files=ctx.max_search_files, max_output_bytes=ctx.max_output_bytes,
+                max_file_bytes=ctx.max_file_bytes, command_timeout_seconds=ctx.command_timeout_seconds,
+                allow_sensitive=True,
+            )
+        started = __import__("time").monotonic()
+        try:
+            result = self.tool_registry.call(name, args, exec_ctx)
+        except Exception as e:
+            result = {"ok": False, "error_code": "tool_error", "message": f"erro interno: {e}", "details": {"name": name}}
+        duration_ms = int((__import__("time").monotonic() - started) * 1000)
+
+        # auditoria (sem conteúdo/segredo/saída completa)
+        payload = {
+            "tool": name,
+            "action_class": spec.action_class,
+            "ok": bool(result.get("ok")),
+            "duration_ms": duration_ms,
+            "args": _args_summary(args),
+            "session_id": session_id,
+        }
+        if not result.get("ok"):
+            payload["error_code"] = result.get("error_code")
+        if approved:
+            payload["approval"] = "approved"
+            payload["approval_id"] = approved_id
+        try:
+            self.event_log.append("tool_call", payload)
+        except Exception:
+            pass
+        return result
+
     def run_tool_task(self, task: str, *, mode: str | ToolMode | None = None,
                        approver=None, max_iterations: int = 8,
                        tool_timeout_seconds: int = 30,
@@ -448,23 +653,72 @@ def make_server(daemon: AgentDaemon, host: str = "127.0.0.1",
             if self.path == "/api/status":
                 body = json.dumps(daemon.status(), ensure_ascii=False).encode()
                 self._send(200, body, "application/json; charset=utf-8")
+            elif self.path == "/api/tools":
+                tools = []
+                for s in daemon.tool_registry.list_specs():
+                    tools.append({
+                        "name": s.name,
+                        "description": s.description,
+                        "action_class": s.action_class,
+                        "input_schema": s.schema,
+                    })
+                body = json.dumps({"ok": True, "data": {"tools": tools, "mode": str(daemon.tool_mode.value if hasattr(daemon.tool_mode,'value') else daemon.tool_mode)}}, ensure_ascii=False).encode()
+                self._send(200, body, "application/json; charset=utf-8")
+            elif self.path == "/api/approvals":
+                body = json.dumps({"ok": True, "data": {"pending": daemon.pending_approvals()}}, ensure_ascii=False).encode()
+                self._send(200, body, "application/json; charset=utf-8")
             else:
                 self._send(200, UI.encode(), "text/html; charset=utf-8")
 
         def do_POST(self) -> None:
-            if self.path != "/api/chat":
-                self._send(404, b'{"error":"not found"}', "application/json")
-                return
             length = int(self.headers.get("Content-Length", 0))
+            raw = self.rfile.read(length) or b"{}"
             try:
-                payload = json.loads(self.rfile.read(length) or b"{}")
-                reply = daemon.chat(str(payload.get("message", "")),
-                                    str(payload.get("session_id", "default")))
-                body = json.dumps({"reply": reply}, ensure_ascii=False).encode()
+                payload = json.loads(raw)
+            except Exception:
+                self._send(400, json.dumps({"ok": False, "error_code": "invalid_json", "message": "JSON inválido", "details": {}}, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+                return
+
+            if self.path == "/api/chat":
+                try:
+                    reply = daemon.chat(str(payload.get("message", "")),
+                                        str(payload.get("session_id", "default")))
+                    body = json.dumps({"reply": reply}, ensure_ascii=False).encode()
+                    self._send(200, body, "application/json; charset=utf-8")
+                except Exception as exc:  # resposta de erro simples para o protótipo
+                    body = json.dumps({"error": str(exc)}, ensure_ascii=False).encode()
+                    self._send(500, body, "application/json; charset=utf-8")
+                return
+
+            if self.path == "/api/tools/call":
+                try:
+                    name = str(payload.get("name") or payload.get("tool") or "")
+                    args = payload.get("args") or {}
+                    session_id = str(payload.get("session_id", "default"))
+                    approved_id = payload.get("approved_id")
+                    if not name:
+                        result = {"ok": False, "error_code": "invalid_args", "message": "campo 'name' é obrigatório", "details": {}}
+                    else:
+                        result = daemon.call_tool(name, args if isinstance(args, dict) else None, session_id=session_id, approved_id=approved_id)
+                    body = json.dumps(result, ensure_ascii=False).encode()
+                    # 200 for policy/validation outcomes (contract ok/error_code); 500 only for unexpected server failure
+                    self._send(200, body, "application/json; charset=utf-8")
+                except Exception as exc:
+                    body = json.dumps({"ok": False, "error_code": "internal_error", "message": str(exc), "details": {}}, ensure_ascii=False).encode()
+                    self._send(500, body, "application/json; charset=utf-8")
+                return
+
+            if self.path == "/api/approvals/approve":
+                approval_id = str(payload.get("approval_id") or "")
+                if not approval_id:
+                    self._send(400, json.dumps({"ok": False, "error_code": "invalid_args", "message": "approval_id é obrigatório", "details": {}}, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+                    return
+                result = daemon.approve(approval_id)
+                body = json.dumps({"ok": bool(result.get("approved")), "data": result}, ensure_ascii=False).encode()
                 self._send(200, body, "application/json; charset=utf-8")
-            except Exception as exc:  # resposta de erro simples para o protótipo
-                body = json.dumps({"error": str(exc)}, ensure_ascii=False).encode()
-                self._send(500, body, "application/json; charset=utf-8")
+                return
+
+            self._send(404, json.dumps({"ok": False, "error_code": "not_found", "message": "not found", "details": {"path": self.path}}, ensure_ascii=False).encode(), "application/json; charset=utf-8")
 
     return ThreadingHTTPServer((host, port), Handler)
 

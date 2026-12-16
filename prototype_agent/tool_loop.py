@@ -2,7 +2,7 @@
 
 - Tipos internos: ToolCallRequest / ToolObservation / ToolLoopResult
 - Tool calling nativo quando o cérebro retorna tool_calls estruturadas.
-- Fallback: somente envelope JSON estrito (objeto JSON com tool_call/tool_calls).
+- Fallback: somente envelope JSON estrito no protocolo único {"tool_calls":[...]}.
   Nunca infere chamada de texto livre.
 - Erros/malformadas/desconhecidas viram observação estruturada.
 - Leituras classe A em paralelo; escritas/execuções sequenciais.

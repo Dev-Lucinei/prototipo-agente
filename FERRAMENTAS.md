@@ -303,9 +303,13 @@ Trecho real da saída:
 - **Prompt gerado do registro real**: `build_tool_system_prompt()` anuncia apenas ferramentas registradas, com nome, classe, descrição e schema JSON.
 - **OpenCodeBrain.next_tool_response()** implementado (mecanismo real: `opencode run --format json`), recebendo mensagens+schemas e devolvendo conteúdo para validação estrita pelo loop. Suporte nativo a tool_calls estruturadas do provedor nesta integração: **NÃO** (CLI textual); protocolo oficial único é o envelope JSON estrito. Resposta fora do envelope vira observação de erro, nunca execução inferida.
 - **daemon.chat() integrado ao ToolLoop**: mensagens normais passam por loop (modelo pede ferramenta → valida → política/aprovação → executa → observação → continua → submit_result encerra). Slash-commands locais preservados. Aprovação negada/expirada/invalidada vira observação estruturada sem efeito colateral e sem derrubar sessão. Aprovações pendentes do daemon são o mecanismo real (`_make_tool_approver`, approval_id, ação exata, fingerprint/hash; reuso por fingerprint aprovado).
+- **API HTTP do daemon para ferramentas (lacuna da auditoria independente corrigida):** `GET /api/tools` lista ferramentas+schemas+modo; `POST /api/tools/call` executa chamada direta com contrato `{"ok":true,"data":...}` / `{"ok":false,"error_code","message","details"}` (validação+policy+aprovação+auditoria no daemon); `GET /api/approvals` lista pendentes; `POST /api/approvals/approve` registra aprovação explícita. Em `approve_writes`, escrita via API retorna `approval_required` sem efeito colateral e só executa após approve + `approved_id` com fingerprint válido.
 - **MockBrain.next_tool_response()** compatível com o loop (retorna envelope oficial), preservando compatibilidade dos testes.
 
 ### Achados da revisão independente corrigidos (com regressão)
+- **Correção final (maior):** auditoria do daemon não persiste comando `/shell` bruto em `policy-decisions.jsonl`/`events.jsonl`/aprovações pendentes; registra hash+len (sem segredo/conteúdo). Regressão: `tests/test_regressao_auditoria_shell.py`.
+- **Redação menor:** docstring/README alinhados ao protocolo único `tool_calls` (sem `tool_call`).
+- **`/shell` legado:** caminho separado do ToolLoop, mas com mesma policy gate A/B/C e auditoria sanitizada; execução de agente preferencial via `run_command`/`run_shell`/API de ferramentas.
 1. Read-only nega acesso sensível sempre (mesmo com aprovação).
 2. Fingerprint de aprovação inclui hash do patch e dos arquivos-alvo (apply_patch); mudança invalida.
 3. Patch tocando arquivo sensível detectado como sensível (exige aprovação classe C).
@@ -319,7 +323,7 @@ Trecho real da saída:
 11. Timeout efetivo do comando limitado pelo timeout da ferramenta.
 
 ### Testes
-- Suíte canônica: `Ran 148 tests ... OK` (inclui 11 regressões + 1 aceite integração 14 itens + 136 anteriores, com ajuste do caso read-only sensível conforme achado 1).
+- Suíte canônica: `Ran 157 tests ... OK` (inclui 11 regressões + 1 aceite integração 14 itens + 7 API tools + 2 regressão auditoria /shell + 136 anteriores, com ajuste do caso read-only sensível conforme achado 1).
 
 ### Demonstração ponta a ponta real (saída)
 

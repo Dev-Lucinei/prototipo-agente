@@ -127,7 +127,7 @@ Os testes usam um cérebro mock; o modo normal é sempre OpenCode
 - Delegação real a subagente OpenCode via API local (`POST /api/session`,
   `POST /api/session/{id}/prompt`), com gate de política, validação de resumo,
   timeout e auditoria (ver `FASE-10.md`).
-- Chat web e API HTTP locais (`GET /api/status`, `POST /api/chat`).
+- Chat web e API HTTP locais (`GET /api/status`, `POST /api/chat`, `GET /api/tools`, `POST /api/tools/call`, `GET /api/approvals`, `POST /api/approvals/approve`).
 
 ## Próximos passos sugeridos
 
@@ -211,6 +211,21 @@ invalidada.
   integração (`opencode run --format json` textual); usa o envelope JSON estrito
   como protocolo oficial. Resposta fora do envelope vira observação de erro
   (nunca execução inferida). Formato legado `{"tool":...}` é rejeitado.
+
+### API HTTP das ferramentas
+
+- `GET /api/tools` — lista ferramentas, schemas e modo.
+- `POST /api/tools/call` — chamada direta (`{"name","args","session_id","approved_id"}`) com contrato `{"ok":true,"data":...}` ou `{"ok":false,"error_code","message","details":...}`; aplica validação, policy, aprovação e auditoria (sem efeito colateral quando bloqueado).
+- `GET /api/approvals` — pendências.
+- `POST /api/approvals/approve` — registra aprovação explícita.
+
+### /shell legado
+
+O comando `/shell` permanece como caminho local/legado (fora do tool loop), mas
+passa pela mesma policy gate A/B/C e auditoria sanitizada: comando bruto não é
+persistido em `policy-decisions.jsonl`/`events.jsonl`/aprovações pendentes (só
+hash/tamanho). Para execuções de agente, preferir `run_command`/`run_shell` via
+tool loop ou `POST /api/tools/call`.
 - Chamada malformada/desconhecida/erro vira observação estruturada para o modelo.
 - Leituras classe A podem rodar em paralelo; escritas/execuções são sequenciais.
 - Limite de iterações (padrão 8): ao atingir, resultado `incomplete` (nunca `success`).
