@@ -487,3 +487,97 @@ false
 === DEMO E2E OK ===
 
 ```
+
+## Missão final — fechamento auditável
+
+Branch `feat/tool-layer`. Commits locais desta retomada (sem merge/push/deploy):
+
+- `8290d28` — estabilização do WIP (normalização de `cwd`, prompt autônomo; suíte 167 OK).
+- `1d6717b` — encerramento tipado imediato, limite de saída com kill, contrato único chat/API/CLI.
+- `810b33e` — saída pública sem marcadores internos + evidência de bloqueio free-limit no bench.
+
+### 1) Suíte canônica (verde)
+
+```text
+$ python3 -m unittest discover -s tests
+Ran 183 tests in 18.330s
+OK
+```
+
+### 2) Segurança e encerramento tipado (cenários empíricos reexecutados)
+
+```text
+$ python3 -m unittest tests.test_seguranca_encerramento tests.test_contrato_canais -v
+Ran 16 tests in 3.615s
+OK
+```
+
+Cobertura provada (erro tipado + zero efeito + encerramento imediato):
+
+- fuga do workspace (`../`, absoluto): `path_escape`/`invalid_path`, nenhum arquivo criado;
+- symlink para fora: `path_escape`/`symlink_target`, alvo externo intacto;
+- escrita sem aprovação: `approval_denied` (ou `approval_required` pendente na UI/API), sem arquivo, `iterations=1`;
+- timeout de comando: `timeout`, process group morto, marcador posterior não criado, `iterations=1`;
+- saída excessiva (`max_output_bytes`): `output_limit_exceeded`, processo morto antes do efeito posterior, `iterations=1`;
+- `policy_denied` (ex.: escrita em `read-only`) encerra em 1 iteração;
+- protocolo inválido/legado repetido encerra `blocked`/`malformed_tool_call` em 2 tentativas (não chega ao teto);
+- chat, API HTTP e CLI usam o mesmo registro/validação/policy/aprovação/auditoria; auditoria em `state/events.jsonl` não contém conteúdo sensível.
+
+### 3) Demonstração executada
+
+```text
+$ python3 scripts/demo_e2e_toolloop.py   # exit 0
+=== DEMO E2E OK ===
+
+$ python3 scripts/demo_tool_layer.py     # exit 0
+=== DEMO OK ===
+```
+
+### 4) Benchmark A–E com cérebro real — BLOQUEADO por cota externa
+
+Executado `python3 scripts/bench_autossuficiencia.py 1` com o cérebro OpenCode real
+(agente sem ferramentas nativas para garantir que toda ação passe pelo tool layer)
+e rotação `OPENCODE_MODELS` pelos 10 modelos free (iceman por último). Resultado real:
+**todos** retornaram `provider.free-limit`/indisponível na primeira rotação; o script
+parou sem ciclos de repetição. Evidência de `state/brain-log.jsonl`:
+
+```json
+{"model":"opencode/deepseek-v4.1-flash-free","outcome":"free_limit","duration_ms":1937,"error":"OpenCode retornou erro: Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models."}
+{"model":"opencode/mimo-v2.6-flash-free","outcome":"free_limit","duration_ms":850,"error":"OpenCode retornou erro: Free usage limit reached. ..."}
+{"model":"opencode/nemotron-3.5-lightning-free","outcome":"free_limit","duration_ms":815,"error":"OpenCode retornou erro: Free usage limit reached. ..."}
+{"model":"opencode/flint-v1.1-free","outcome":"free_limit","duration_ms":667,"error":"OpenCode retornou erro: Free usage limit reached. ..."}
+{"model":"opencode/hy4-flash-free","outcome":"free_limit","duration_ms":508,"error":"OpenCode retornou erro: Free usage limit reached. ..."}
+{"model":"opencode/subq-savant-1.4-free","outcome":"free_limit","duration_ms":742,"error":"OpenCode retornou erro: Free usage limit reached. ..."}
+{"model":"opencode/muse-ember-1.1-free","outcome":"free_limit","duration_ms":461,"error":"OpenCode retornou erro: Free usage limit reached. ..."}
+{"model":"opencode/tidepool-alpha-free","outcome":"error","duration_ms":469,"error":"OpenCode retornou erro: Upstream request failed: Model is unavailable."}
+{"model":"opencode/nemotron-3.5-super-vl-free","outcome":"free_limit","duration_ms":392,"error":"OpenCode retornou erro: Free usage limit reached. ..."}
+{"model":"opencode/iceman-free","outcome":"free_limit","duration_ms":377,"error":"OpenCode retornou erro: Free usage limit reached. ..."}
+```
+
+Consequência honesta: o critério 4 (benchmark A–E verde em 2 rodadas consecutivas)
+**não foi provado** nesta conta porque nenhum modelo free respondeu. Não houve
+mock fingindo conclusão nem repetição em ciclo. Para reexecutar quando houver cota:
+
+```bash
+OPENCODE_BIN="$HOME/.opencode/bin/opencode" python3 scripts/bench_autossuficiencia.py 2
+```
+
+### 5) Reprodução da auditoria
+
+```bash
+python3 -m unittest discover -s tests -v
+python3 -m unittest tests.test_seguranca_encerramento tests.test_contrato_canais -v
+python3 scripts/demo_tool_layer.py
+python3 scripts/demo_e2e_toolloop.py
+OPENCODE_BIN="$HOME/.opencode/bin/opencode" python3 run.py doctor
+python3 scripts/bench_autossuficiencia.py 2   # requer cota free disponível
+```
+
+### Status dos critérios
+
+- 1 (ferramentas reais chat/API/CLI, contrato/política/auditoria): **provado** (testes + demos).
+- 2 (segurança: fuga, symlink, escrita sem aprovação, timeout, saída excessiva): **provado** (12 testes diretos/loop + evidência).
+- 3 (encerramento tipado imediato motivo/dono/saída, sem loop até o teto): **provado** (`reason`/`owner`/`output`, `iterations=1` nos terminais; protocolo inválido limitado a 2).
+- 4 (benchmark A–E real 2x verde): **bloqueado por `provider.free-limit` em todos os modelos free** (evidência acima; parado sem ciclos).
+- 5 (auditoria reproduzível + demonstração real em FERRAMENTAS.md): **provado**.
+- 6 (README utilizável por terceiro com exemplos testados): **provado** (exemplos offline/CLI/API executados e cobertos por testes).

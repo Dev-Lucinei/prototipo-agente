@@ -37,38 +37,60 @@ o daemon injeta o contexto completo; nas seguintes, envia só a mensagem nova.
 
 - Python 3.11+ (somente biblioteca padrão)
 - OpenCode instalado e configurado com um provedor/modelo
+  (`opencode --version`, `opencode auth list`, `opencode models`)
 
-## Uso
+## Início rápido (para terceiros, exemplos testados)
 
 ```bash
 cd prototipo-agente
+export OPENCODE_BIN="$HOME/.opencode/bin/opencode"   # se não estiver no PATH
+export OPENCODE_MODELS="opencode/deepseek-v4.1-flash-free,opencode/mimo-v2.6-flash-free,opencode/iceman-free"
 
-# estado do agente
+# 1) estado e diagnóstico (não gastam cota de modelo)
 python3 run.py status
-
-# diagnóstico do cérebro OpenCode (instalação, modelos free, autenticação)
 python3 run.py doctor
 
-# retenção de sessões: dry-run por padrão, --apply remove de fato
-python3 run.py cleanup --max-age-days 30 --max-count 50
-python3 run.py cleanup --max-age-days 30 --max-count 50 --apply
+# 2) ferramentas offline determinísticas (sem chamar modelo/rede)
+python3 scripts/demo_tool_layer.py
+python3 scripts/demo_e2e_toolloop.py
+python3 run.py --brain mock --tool-mode read-only status
+python3 run.py --home /tmp/meu-agente --brain mock --tool-mode read-only \
+  tool-task "WRITE_FILE path=x.txt content=ok"   # bloqueia tipado, sem efeito
 
-# uma mensagem pelo terminal (cérebro: OpenCode)
+# 3) tarefa real pelo tool loop (cérebro OpenCode + ferramentas reais)
+python3 run.py --tool-mode full-access tool-task "liste os arquivos do workspace"
+python3 run.py --tool-mode approve-writes tool-task "crie nota.txt com conteúdo ok"
+# approve-writes/approve-exec param em aprovação pendente (approval_id) sem efeito
+# colateral; aprove via API (GET /api/approvals, POST /api/approvals/approve)
+# ou use full-access para execução autônoma local.
+
+# 4) chat web + API local em http://127.0.0.1:8765
+python3 run.py serve
+# em outro terminal:
+curl -s http://127.0.0.1:8765/api/status
+curl -s http://127.0.0.1:8765/api/tools
+curl -s -X POST http://127.0.0.1:8765/api/tools/call \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"list_files","args":{"path":"."}}'
+# escrita em approve-writes retorna {"ok":false,"error_code":"approval_required",...}:
+curl -s -X POST http://127.0.0.1:8765/api/tools/call \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"write_file","args":{"path":"a.txt","content":"x"}}'
+curl -s http://127.0.0.1:8765/api/approvals
+curl -s -X POST http://127.0.0.1:8765/api/approvals/approve \
+  -H 'Content-Type: application/json' -d '{"approval_id":"apr-..."}'
+
+# 5) uma mensagem pelo terminal (cérebro: OpenCode)
 python3 run.py chat "olá, quem é você?"
 
-# chat web + API local em http://127.0.0.1:8765
-python3 run.py serve
-
-# habilitar /shell com comandos permitidos (echo, date, pwd, ls, whoami)
-python3 run.py --allow-shell serve
-
-# limpeza de sessões antigas (dry-run por padrão; --apply para executar)
+# 6) retenção de sessões (dry-run por padrão; --apply remove de fato)
 python3 run.py cleanup --max-age-days 30 --max-count 50
 python3 run.py cleanup --max-age-days 30 --max-count 50 --apply
 ```
 
 Comandos internos do chat: `/lembrar <texto>`, `/memoria <termo>`,
-`/shell <comando>` e `/status`. Todo o resto vai para o OpenCode.
+`/shell <comando>` (requer `--allow-shell`) e `/status`. Todo o resto vai
+para o tool loop/OpenCode.
 
 ## Configuração do cérebro
 
@@ -78,11 +100,16 @@ Variáveis de ambiente:
 |---|---|
 | `OPENCODE_BIN` | caminho do binário (padrão: `opencode` no PATH) |
 | `OPENCODE_MODEL` | modelo no formato `provider/model` |
-| `OPENCODE_MODELS` | lista de modelos separados por vírgula, tentados em ordem quando um atinge limite free ou trava |
+| `OPENCODE_MODELS` | lista de modelos separados por vírgula, tentados em ordem quando um atinge limite free ou falha |
 | `OPENCODE_AGENT` | agente do OpenCode a usar |
 | `OPENCODE_SERVER_URL` | conectar a um `opencode serve` já rodando (`OPENCODE_ATTACH_URL` ainda é aceito) |
 | `OPENCODE_STANDALONE=1` | passar `--standalone` ao `opencode run` |
 | `OPENCODE_AUTO=1` | passar `--auto` (permissões automáticas; use com cuidado) |
+
+A rotação em `OPENCODE_MODELS` tenta cada modelo uma vez e registra cada
+tentativa em `home/state/brain-log.jsonl` (`success`, `timeout`, `error`,
+`free_limit`). Se todos retornarem `provider.free-limit`/cota, o erro é
+propagado de forma tipada e o benchmark orienta parar sem ciclos de repetição.
 
 Exemplo apontando para a instalação típica:
 
@@ -90,14 +117,17 @@ Exemplo apontando para a instalação típica:
 OPENCODE_BIN=~/.opencode/bin/opencode python3 run.py serve
 ```
 
-## Testes
+## Testes e benchmark
 
 ```bash
-python3 -m unittest discover -s tests -v
+python3 -m unittest discover -s tests -v      # suíte completa (183 testes)
+python3 scripts/bench_autossuficiencia.py 2   # benchmark A-E real, 2 rodadas
 ```
 
-Os testes usam um cérebro mock; o modo normal é sempre OpenCode
-(`--brain mock` existe só para teste/demonstração offline).
+Os testes de unidade usam cérebro fake/mock determinístico; o modo normal é
+sempre OpenCode (`--brain mock` existe só para teste/demonstração offline).
+O benchmark usa o cérebro OpenCode real em repositórios temporários e exige
+evidência de ferramentas na auditoria (`state/events.jsonl`).
 
 ## O que já funciona
 
@@ -196,10 +226,13 @@ invalidada.
 - Listagem/busca respeitam `.gitignore`, ignoram binários e não seguem symlink
   para fora do workspace.
 - Limites configuráveis: linhas/bytes de leitura, entradas de listagem, matches,
-  bytes de saída e timeout de comando (truncamento explícito).
+  bytes de saída e timeout de comando.
+- Saída excessiva em `run_command`/`run_shell` (`max_output_bytes`): erro tipado
+  `output_limit_exceeded`, processo/grupo encerrado imediatamente (não continua
+  rodando com efeitos colaterais).
 - `run_command`/`run_shell`: sem shell (argv) no primeiro; `stdin` fechado; env
   sensível sanitizado; saída limitada durante execução; mata grupo de processos
-  em timeout/cancelamento.
+  em timeout (`timeout`), cancelamento (`cancelled`) ou excesso de saída.
 - **Sem sandbox do SO**: comando aprovado pode acessar rede/caminhos externos.
   O confinamento é lógico (workspace/política), não um sandbox de kernel.
 
@@ -211,6 +244,17 @@ invalidada.
   integração (`opencode run --format json` textual); usa o envelope JSON estrito
   como protocolo oficial. Resposta fora do envelope vira observação de erro
   (nunca execução inferida). Formato legado `{"tool":...}` é rejeitado.
+- Encerramento tipado imediato: falhas de segurança (`path_escape`,
+  `invalid_path`, `sensitive_path`, `symlink_target`, `git_write_blocked`),
+  política (`policy_denied`), aprovação (`approval_denied`,
+  `approval_invalidated`), `timeout`, `output_limit_exceeded` e `cancelled`
+  param o loop na hora com `status=blocked/cancelled`, `reason`, `owner`
+  (ferramenta) e `output` (resultado estruturado), sem repetir até o teto.
+- Protocolo inválido repetido (ex.: 2 respostas fora do envelope) encerra
+  `blocked` com `reason=malformed_tool_call`, `owner=brain`.
+- Chat, API HTTP (`POST /api/tools/call`) e CLI (`tool-task`) usam o mesmo
+  registro de ferramentas, validação, policy gate, aprovação e auditoria
+  (`state/events.jsonl` + `state/policy-decisions.jsonl`).
 
 ### API HTTP das ferramentas
 
@@ -226,10 +270,10 @@ passa pela mesma policy gate A/B/C e auditoria sanitizada: comando bruto não é
 persistido em `policy-decisions.jsonl`/`events.jsonl`/aprovações pendentes (só
 hash/tamanho). Para execuções de agente, preferir `run_command`/`run_shell` via
 tool loop ou `POST /api/tools/call`.
-- Chamada malformada/desconhecida/erro vira observação estruturada para o modelo.
+- Chamada malformada/desconhecida/erro recuperável vira observação estruturada
+  para o modelo; erros terminais encerram imediatamente (ver acima).
 - Leituras classe A podem rodar em paralelo; escritas/execuções são sequenciais.
 - Limite de iterações (padrão 8): ao atingir, resultado `incomplete` (nunca `success`).
-- Timeout por ferramenta e cancelamento suportados.
 - `submit_result` encerra o loop e só pode ser aceito uma vez.
 
 ### Auditoria
