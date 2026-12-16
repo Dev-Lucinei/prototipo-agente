@@ -61,6 +61,10 @@ python3 run.py serve
 
 # habilitar /shell com comandos permitidos (echo, date, pwd, ls, whoami)
 python3 run.py --allow-shell serve
+
+# limpeza de sessões antigas (dry-run por padrão; --apply para executar)
+python3 run.py cleanup --max-age-days 30 --max-count 50
+python3 run.py cleanup --max-age-days 30 --max-count 50 --apply
 ```
 
 Comandos internos do chat: `/lembrar <texto>`, `/memoria <termo>`,
@@ -108,6 +112,9 @@ Os testes usam um cérebro mock; o modo normal é sempre OpenCode
 - Auditoria do cérebro: cada tentativa (modelo, desfecho, duração) é
   registrada em `home/state/brain-log.jsonl`, sem conteúdo da conversa;
   `audit_summary()` resume tentativas por modelo e desfecho (ver `FASE-5.md`).
+- Retenção/limpeza de sessões antigas (`cleanup`): política configurável por
+  idade e/ou quantidade, nunca apaga sessão ativa, dry-run por padrão e
+  `--apply` para executar (ver `FASE-6.md`).
 - Chat web e API HTTP locais (`GET /api/status`, `POST /api/chat`).
 
 ## Próximos passos sugeridos
@@ -115,5 +122,4 @@ Os testes usam um cérebro mock; o modo normal é sempre OpenCode
 1. Canal WhatsApp ligado à mesma sessão e memória.
 2. Subagentes de verdade, delegados pelo daemon ao OpenCode.
 3. Conectores (e-mail, calendário, navegador) com aprovação por ação.
-4. Retenção e limpeza de sessões antigas em `home/agents/`.
-5. Empacotar a célula (container) separando imagem do runtime e volume da casa.
+4. Empacotar a célula (container) separando imagem do runtime e volume da casa.

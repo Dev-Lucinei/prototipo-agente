@@ -118,15 +118,23 @@ class CleanupCoreTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             home = AgentHome(make_home(Path(tmp)))
             now = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
-            # s1 é recente mas cai fora do max_count; s2 é antiga mas dentro do count; s3 ok
+            # ordem por recência: s3 (1h), s1 (1d), s2 (40d)
             make_session(home, "s1", now - timedelta(days=1))
             make_session(home, "s2", now - timedelta(days=40))
             make_session(home, "s3", now - timedelta(hours=1))
-            report = cleanup_sessions(home, max_age_days=30, max_count=1, now=now)
-            self.assertIn("s2", report["candidates"])  # velha
-            # s1 é recente, mas excede count=1 (só s3 fica) -> candidata por quantidade
-            self.assertIn("s1", report["candidates"])
+            report = cleanup_sessions(home, max_age_days=30, max_count=2, now=now)
+            # s2: velha (>30d) e também fora do max_count=2 -> candidata
+            self.assertIn("s2", report["candidates"])
+            # s1: recente e dentro do count -> mantida
+            self.assertNotIn("s1", report["candidates"])
+            # s3: mais recente -> mantida
             self.assertNotIn("s3", report["candidates"])
+
+            # caso onde count remove o que a idade não removeria
+            report2 = cleanup_sessions(home, max_age_days=365, max_count=2, now=now)
+            self.assertIn("s2", report2["candidates"])   # fora do count
+            self.assertNotIn("s1", report2["candidates"])
+            self.assertNotIn("s3", report2["candidates"])
 
     def test_no_policy_means_nothing_removed(self):
         with tempfile.TemporaryDirectory() as tmp:
