@@ -1513,8 +1513,12 @@ def _sanitize_env(extra_allow: set[str] | None = None) -> dict[str, str]:
     return env
 
 
-def _read_limited_output(proc: subprocess.Popen, max_bytes: int, timeout: int, cancel_event=None) -> tuple[str, str, bool, bool, bool]:
-    """Read stdout/stderr with byte cap during execution. Returns (out, err, truncated, timed_out, cancelled)."""
+def _read_limited_output(proc: subprocess.Popen, max_bytes: int, timeout: int, cancel_event=None) -> tuple[str, str, bool, bool, bool, bool]:
+    """Read stdout/stderr with byte cap during execution.
+
+    Returns (out, err, truncated, timed_out, cancelled, limit_exceeded).
+    Ao exceder o limite, para de ler imediatamente; o chamador mata o grupo.
+    """
     import selectors
     sel = selectors.DefaultSelector()
     assert proc.stdout is not None
@@ -1528,6 +1532,7 @@ def _read_limited_output(proc: subprocess.Popen, max_bytes: int, timeout: int, c
     err_parts: list[bytes] = []
     total = 0
     truncated = False
+    limit_exceeded = False
     deadline = time.monotonic() + timeout
     timed_out = False
     cancelled = False
@@ -1541,10 +1546,6 @@ def _read_limited_output(proc: subprocess.Popen, max_bytes: int, timeout: int, c
             break
         events = sel.select(timeout=min(0.2, remaining))
         if not events:
-            if proc.poll() is not None:
-                # drain remaining
-                pass
-            # loop again to check timeout/poll
             if proc.poll() is not None and not events:
                 # one more non-blocking drain
                 for key in list(sel.get_map().values()):
@@ -1562,8 +1563,14 @@ def _read_limited_output(proc: subprocess.Popen, max_bytes: int, timeout: int, c
                             total += len(take)
                             if len(take) < len(chunk):
                                 truncated = True
+                                limit_exceeded = True
+                                break
                         else:
                             truncated = True
+                            limit_exceeded = True
+                            break
+                if limit_exceeded:
+                    break
                 break
             continue
         for key, _ in events:
@@ -1588,29 +1595,38 @@ def _read_limited_output(proc: subprocess.Popen, max_bytes: int, timeout: int, c
                 total += len(take)
                 if len(take) < len(chunk):
                     truncated = True
-                    # keep draining to avoid blocking but discard
+                    limit_exceeded = True
+                    break
             else:
                 truncated = True
-                # discard
+                limit_exceeded = True
+                break
+        if limit_exceeded:
+            break
         if proc.poll() is not None and not sel.get_map():
             break
-    # final drain
-    for stream, parts, name in ((proc.stdout, out_parts, "stdout"), (proc.stderr, err_parts, "stderr")):
-        try:
-            while True:
-                chunk = os.read(stream.fileno(), 65536)
-                if not chunk:
-                    break
-                if total < max_bytes:
-                    take = chunk[: max_bytes - total]
-                    parts.append(take)
-                    total += len(take)
-                    if len(take) < len(chunk):
+    # final drain (only when process ended/limit not exceeded)
+    if not limit_exceeded:
+        for stream, parts, name in ((proc.stdout, out_parts, "stdout"), (proc.stderr, err_parts, "stderr")):
+            try:
+                while True:
+                    chunk = os.read(stream.fileno(), 65536)
+                    if not chunk:
+                        break
+                    if total < max_bytes:
+                        take = chunk[: max_bytes - total]
+                        parts.append(take)
+                        total += len(take)
+                        if len(take) < len(chunk):
+                            truncated = True
+                            limit_exceeded = True
+                            break
+                    else:
                         truncated = True
-                else:
-                    truncated = True
-        except Exception:
-            pass
+                        limit_exceeded = True
+                        break
+            except Exception:
+                pass
     try:
         sel.close()
     except Exception:
@@ -1621,6 +1637,7 @@ def _read_limited_output(proc: subprocess.Popen, max_bytes: int, timeout: int, c
         truncated,
         timed_out,
         cancelled,
+        limit_exceeded,
     )
 
 
@@ -1698,7 +1715,7 @@ def _run_exec(argv: list[str], cwd: Path, ctx: ToolContext, *, shell: bool = Fal
         return err("exec_error", f"falha ao executar: {e}", {"argv": argv})
 
     try:
-        out, err_out, truncated, timed_out, cancelled = _read_limited_output(proc, ctx.max_output_bytes, timeout, cancel_event=getattr(ctx, 'cancel_event', None))
+        out, err_out, truncated, timed_out, cancelled, limit_exceeded = _read_limited_output(proc, ctx.max_output_bytes, timeout, cancel_event=getattr(ctx, 'cancel_event', None))
         if cancelled:
             _kill_process_group(proc)
             try:
@@ -1711,6 +1728,21 @@ def _run_exec(argv: list[str], cwd: Path, ctx: ToolContext, *, shell: bool = Fal
                 "stdout": out,
                 "stderr": err_out,
                 "truncated": truncated,
+            })
+        if limit_exceeded:
+            _kill_process_group(proc)
+            try:
+                proc.wait(timeout=1)
+            except Exception:
+                pass
+            return err("output_limit_exceeded", f"saída excedeu o limite de {ctx.max_output_bytes} bytes; processo encerrado", {
+                "argv": argv if not shell else None,
+                "command": command_str if shell else None,
+                "stdout": out,
+                "stderr": err_out,
+                "truncated": True,
+                "max_output_bytes": ctx.max_output_bytes,
+                "output_limit_exceeded": True,
             })
         if timed_out:
             _kill_process_group(proc)

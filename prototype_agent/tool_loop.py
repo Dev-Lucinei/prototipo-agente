@@ -26,6 +26,26 @@ from .policy import DEFAULT_TOOL_MODE, ActionClass, ToolMode, evaluate_tool_call
 from .tools import ToolContext, ToolRegistry, err, is_sensitive_path, resolve_workspace_path
 
 
+# Erros que encerram o loop imediatamente de forma tipada. Não são
+# "recuperáveis pelo modelo": repetir a chamada só gastaria iterações.
+TERMINAL_ERROR_CODES = {
+    "approval_denied",
+    "approval_invalidated",
+    "policy_denied",
+    "path_escape",
+    "invalid_path",
+    "sensitive_path",
+    "git_write_blocked",
+    "symlink_target",
+    "timeout",
+    "output_limit_exceeded",
+    "cancelled",
+}
+
+# Falhas de protocolo consecutivas toleradas antes de encerrar (nunca até o teto).
+MAX_CONSECUTIVE_PROTOCOL_ERRORS = 2
+
+
 @dataclass
 class ToolCallRequest:
     name: str
@@ -40,6 +60,21 @@ class ToolLoopResult:
     observations: list[dict[str, Any]] = field(default_factory=list)
     iterations: int = 0
     submitted: bool = False
+    # Encerramento tipado: motivo (error_code), dono (ferramenta/cérebro) e saída.
+    reason: str = ""
+    owner: str = ""
+    output: dict[str, Any] | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "summary": self.summary,
+            "iterations": self.iterations,
+            "submitted": self.submitted,
+            "reason": self.reason,
+            "owner": self.owner,
+            "output": self.output,
+        }
 
 
 @dataclass
@@ -101,6 +136,7 @@ def build_tool_system_prompt(registry: ToolRegistry, mode: Any = DEFAULT_TOOL_MO
         "- Caminhos são relativos à RAIZ DO WORKSPACE. Use \".\" para o diretório raiz do workspace. Não prefixe com \"workspace\".",
         "- Para run_command, argv é a lista de argumentos (ex.: [\"python3\",\"-m\",\"pytest\",\"-q\"]). cwd é relativo à raiz do workspace (default \".\").",
         "- Trabalhe de forma autônoma: explore, edite, rode testes, interprete falhas, corrija e repita até passar. Não desista na primeira falha.",
+        "- NÃO use ferramentas nativas do OpenCode (bash/read/write/edit/grep); apenas devolva o envelope JSON e o executor externo aplica as ferramentas.",
         "- No submit_result, inclua resumo honesto com o que foi feito e evidência (testes/saída).",
         "",
         f"Modo de permissão atual: {getattr(mode, 'value', mode)}",
@@ -301,9 +337,13 @@ class ToolLoop:
             {"role": "user", "content": task},
         ]
         observations: list[dict[str, Any]] = []
+        consecutive_protocol_errors = 0
         for iteration in range(1, self.config.max_iterations + 1):
             if self._is_cancelled():
-                return ToolLoopResult(status="cancelled", summary="cancelado", observations=observations, iterations=iteration - 1, submitted=self._submitted)
+                return ToolLoopResult(status="cancelled", summary="cancelado", observations=observations,
+                                      iterations=iteration - 1, submitted=self._submitted,
+                                      reason="cancelled", owner="brain",
+                                      output={"error_code": "cancelled"})
             response = self._brain_next(messages)
             calls, parse_errors = _parse_tool_calls_from_response(response)
             if parse_errors:
@@ -311,8 +351,18 @@ class ToolLoop:
                     observations.append(pe)
                     messages.append({"role": "tool_observation", "content": json.dumps(pe, ensure_ascii=False)})
                 if not calls:
+                    consecutive_protocol_errors += 1
+                    if consecutive_protocol_errors >= MAX_CONSECUTIVE_PROTOCOL_ERRORS:
+                        last = observations[-1]
+                        return ToolLoopResult(
+                            status="blocked",
+                            summary=f"encerrado (malformed_tool_call); owner=brain; {last.get('message','')}",
+                            observations=observations, iterations=iteration,
+                            submitted=self._submitted, reason="malformed_tool_call",
+                            owner="brain", output=last)
                     # ask model to recover
                     continue
+            consecutive_protocol_errors = 0
 
             if not calls:
                 observations.append(err("malformed_tool_call", "nenhuma chamada de ferramenta"))
@@ -329,25 +379,31 @@ class ToolLoop:
                 if res.get("_submit"):
                     data = res.get("data") or {}
                     return ToolLoopResult(status=data.get("status", "done"), summary=data.get("summary", ""),
-                                          observations=observations, iterations=iteration, submitted=True)
+                                          observations=observations, iterations=iteration, submitted=True,
+                                          reason="submitted", owner="submit_result", output=res)
                 if res.get("_cancelled"):
                     return ToolLoopResult(status="cancelled", summary="cancelado", observations=observations,
-                                          iterations=iteration, submitted=self._submitted)
-                if res.get("_blocked"):
-                    code = res.get("_blocked")
+                                          iterations=iteration, submitted=self._submitted,
+                                          reason="cancelled", owner=res.get("_owner") or "tool",
+                                          output=res)
+                if res.get("_terminal") or res.get("_blocked"):
+                    code = res.get("error_code") or res.get("_blocked") or "blocked"
                     detail = res.get("message") or code
-                    tool = (res.get("details") or {}).get("tool")
+                    tool = res.get("_owner") or (res.get("details") or {}).get("tool")
                     approval_id = res.get("_approval_id") or (res.get("details") or {}).get("approval_id")
                     parts = [f"bloqueado ({code})"]
                     if tool: parts.append(f"tool={tool}")
                     if approval_id: parts.append(f"approval_id={approval_id}")
                     parts.append(detail)
                     return ToolLoopResult(status="blocked", summary="; ".join(parts),
-                                          observations=observations, iterations=iteration, submitted=False)
+                                          observations=observations, iterations=iteration, submitted=False,
+                                          reason=code, owner=tool or "tool", output=res)
             # continue loop
         # limit reached
         return ToolLoopResult(status="incomplete", summary="limite de iterações atingido", observations=observations,
-                              iterations=self.config.max_iterations, submitted=self._submitted)
+                              iterations=self.config.max_iterations, submitted=self._submitted,
+                              reason="iteration_limit", owner="loop",
+                              output={"max_iterations": self.config.max_iterations})
 
     def _brain_next(self, messages: list[dict[str, Any]]) -> Any:
         # support FakeToolBrain and brains with next_tool_response
@@ -480,6 +536,8 @@ class ToolLoop:
                         self._log("tool_call", {"tool": call.name, "action_class": spec.action_class, "ok": False, "error_code": "approval_invalidated", "approval": "invalidated", "approval_id": approval_id})
                         r = err("approval_invalidated", "aprovação invalidada: arquivo mudou entre aprovação e execução", {"tool": call.name, "approval_id": approval_id})
                         r["_blocked"] = "approval_invalidated"
+                        r["_terminal"] = True
+                        r["_owner"] = call.name
                         return r
                     decision = evaluate_tool_call(call.name, spec.action_class, self.config.mode,
                                                   sensitive=sensitive, approved=True)
@@ -502,16 +560,23 @@ class ToolLoop:
                     r = err(code, msg, details)
                     r["_blocked"] = code
                     r["_approval_id"] = approval_id
+                    r["_terminal"] = True
+                    r["_owner"] = call.name
                     return r
             else:
                 self._log("tool_call", {"tool": call.name, "action_class": spec.action_class, "ok": False, "error_code": "approval_denied", "approval": "missing"})
                 r = err("approval_denied", "aprovação ausente: nenhum aprovador configurado", {"tool": call.name, "action_class": spec.action_class, "reason": decision.reason})
                 r["_blocked"] = "approval_denied"
+                r["_terminal"] = True
+                r["_owner"] = call.name
                 return r
 
         if not decision.allowed:
             self._log("tool_call", {"tool": call.name, "action_class": spec.action_class, "ok": False, "error_code": "policy_denied"})
-            return err("policy_denied", decision.reason, {"tool": call.name, "action_class": spec.action_class})
+            r = err("policy_denied", decision.reason, {"tool": call.name, "action_class": spec.action_class})
+            r["_terminal"] = True
+            r["_owner"] = call.name
+            return r
 
         # execute with timeout
         started = time.monotonic()
@@ -537,6 +602,11 @@ class ToolLoop:
             log_payload["approval_id"] = approval_id
         # truncate any big output in result for observation? keep as is but log is safe
         self._log("tool_call", log_payload)
+
+        # erros terminais (segurança/timeout/limite) encerram imediatamente o loop
+        if not res.get("ok") and res.get("error_code") in TERMINAL_ERROR_CODES:
+            res["_terminal"] = True
+            res["_owner"] = call.name
 
         # mark submit
         if call.name == "submit_result" and res.get("ok"):

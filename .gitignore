@@ -3,3 +3,4 @@ __pycache__/
 home/state/
 home/agents/
 *.zip
+bench_results.json

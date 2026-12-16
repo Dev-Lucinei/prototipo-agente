@@ -265,6 +265,9 @@ class OpenCodeBrain:
                 text = self._run_text_prompt(prompt, model=model)
             except BrainUnavailable as exc:
                 last_error = exc
+                detail = str(exc)
+                outcome = "free_limit" if ("free" in detail.lower() and "limit" in detail.lower()) else "error"
+                self._log_attempt(session_key, model, outcome, started, detail)
                 continue
             # devolve texto bruto; o ToolLoop valida o envelope estrito
             self._log_attempt(session_key, model, "success", started)
@@ -280,6 +283,7 @@ class OpenCodeBrain:
             "Se houver observação de erro, corrija a chamada.",
             "Caminhos são relativos à RAIZ DO WORKSPACE. Use \".\" como cwd raiz. Não prefixe com \"workspace\".",
             "Trabalhe de forma autônoma: explore, rode testes, corrija, repita até passar; depois submit_result com evidência honesta.",
+            "NÃO use ferramentas nativas do OpenCode (bash/read/write/edit/grep); você só responde o JSON e o executor externo aplica as ferramentas.",
         ]
         if tools_schema:
             lines.append("")

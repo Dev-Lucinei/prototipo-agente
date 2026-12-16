@@ -56,9 +56,11 @@ class RunCommandTests(unittest.TestCase):
             reg = build_default_registry()
             ctx = ToolContext(workspace_root=ws, max_output_bytes=200)
             r = reg.call("run_command", {"argv": ["python3", "-c", "print('X'*5000)"]}, ctx)
-            self.assertTrue(r["ok"])
-            self.assertTrue(r["data"]["truncated"])
-            self.assertLessEqual(len(r["data"]["stdout"].encode("utf-8")), 400)
+            # saída excessiva é erro tipado (processo encerrado), não sucesso truncado
+            self.assertFalse(r["ok"])
+            self.assertEqual(r["error_code"], "output_limit_exceeded")
+            self.assertTrue(r["details"]["truncated"])
+            self.assertLessEqual(len(r["details"]["stdout"].encode("utf-8")), 400)
 
     def test_run_command_no_shell_metacharacters(self):
         # sem shell: '*' não expande

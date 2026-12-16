@@ -576,15 +576,13 @@ class AgentDaemon:
                 "status": result.status,
                 "iterations": result.iterations,
                 "submitted": result.submitted,
+                "reason": result.reason,
+                "owner": result.owner,
             })
         except Exception:
             pass
-        return {
-            "status": result.status,
-            "summary": result.summary,
-            "iterations": result.iterations,
-            "submitted": result.submitted,
-        }
+        out = result.as_dict()
+        return out
 
     def cleanup_sessions(self, *, max_age_days=None, max_count=None,
                          active_session_ids=None, now=None,
