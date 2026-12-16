@@ -46,6 +46,13 @@ TERMINAL_ERROR_CODES = {
 MAX_CONSECUTIVE_PROTOCOL_ERRORS = 2
 
 
+def _public_output(res: Any) -> Any:
+    """Remove marcadores internos (_submit/_terminal/etc.) da saída pública."""
+    if not isinstance(res, dict):
+        return res
+    return {k: v for k, v in res.items() if not str(k).startswith("_")}
+
+
 @dataclass
 class ToolCallRequest:
     name: str
@@ -380,12 +387,12 @@ class ToolLoop:
                     data = res.get("data") or {}
                     return ToolLoopResult(status=data.get("status", "done"), summary=data.get("summary", ""),
                                           observations=observations, iterations=iteration, submitted=True,
-                                          reason="submitted", owner="submit_result", output=res)
+                                          reason="submitted", owner="submit_result", output=_public_output(res))
                 if res.get("_cancelled"):
                     return ToolLoopResult(status="cancelled", summary="cancelado", observations=observations,
                                           iterations=iteration, submitted=self._submitted,
                                           reason="cancelled", owner=res.get("_owner") or "tool",
-                                          output=res)
+                                          output=_public_output(res))
                 if res.get("_terminal") or res.get("_blocked"):
                     code = res.get("error_code") or res.get("_blocked") or "blocked"
                     detail = res.get("message") or code
@@ -397,7 +404,7 @@ class ToolLoop:
                     parts.append(detail)
                     return ToolLoopResult(status="blocked", summary="; ".join(parts),
                                           observations=observations, iterations=iteration, submitted=False,
-                                          reason=code, owner=tool or "tool", output=res)
+                                          reason=code, owner=tool or "tool", output=_public_output(res))
             # continue loop
         # limit reached
         return ToolLoopResult(status="incomplete", summary="limite de iterações atingido", observations=observations,

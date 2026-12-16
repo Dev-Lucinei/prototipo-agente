@@ -308,6 +308,13 @@ def main():
     out = REPO / "bench_results.json"
     out.write_text(json.dumps(all_rounds, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"Resultados salvos em {out}")
+    errors = [str(r.get("error") or "") for rr in all_rounds for r in rr if r.get("error")]
+    def _quota_error(e: str) -> bool:
+        low = e.lower()
+        return (("free usage limit" in low) or ("free_limit" in low)
+                or ("free-limit" in low) or ("model is unavailable" in low))
+    if errors and all(_quota_error(e) for e in errors):
+        print("BLOQUEIO: provider.free-limit em todos os modelos free; pare sem ciclos.")
     return 0 if (all(all(r.get("passed") for r in rr) for rr in all_rounds)
                  and len(all_rounds) == rounds) else 1
 
