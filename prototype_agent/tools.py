@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -57,6 +58,7 @@ DEFAULT_MAX_SEARCH_MATCHES = 200
 DEFAULT_MAX_SEARCH_FILES = 500
 DEFAULT_MAX_OUTPUT_BYTES = 64_000
 DEFAULT_MAX_FILE_BYTES = 512_000
+DEFAULT_COMMAND_TIMEOUT_SECONDS = 30
 
 
 @dataclass
@@ -69,6 +71,7 @@ class ToolContext:
     max_search_files: int = DEFAULT_MAX_SEARCH_FILES
     max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES
+    command_timeout_seconds: int = DEFAULT_COMMAND_TIMEOUT_SECONDS
     allow_sensitive: bool = False  # only when explicitly approved by policy layer
 
     def __post_init__(self) -> None:
@@ -1004,6 +1007,39 @@ def build_default_registry() -> ToolRegistry:
         handler=_tool_move_file,
     ))
 
+    # Stage 3: execução
+    reg.register(ToolSpec(
+        name="run_command",
+        description="Executa comando sem shell (argv), cwd validado, stdin fechado, saída limitada, timeout com kill de process group, env sanitizado. Sem sandbox do SO: comando aprovado pode acessar rede/caminhos externos.",
+        schema={
+            "type": "object",
+            "properties": {
+                "argv": {"type": "array", "items": {"type": "string"}},
+                "cwd": {"type": "string"},
+            },
+            "required": ["argv"],
+            "additionalProperties": False,
+        },
+        action_class="B",
+        handler=_tool_run_command,
+    ))
+
+    reg.register(ToolSpec(
+        name="run_shell",
+        description="Executa comando via shell (classe C, sempre requer aprovação explícita). Sem sandbox do SO.",
+        schema={
+            "type": "object",
+            "properties": {
+                "command": {"type": "string", "minLength": 1},
+                "cwd": {"type": "string"},
+            },
+            "required": ["command"],
+            "additionalProperties": False,
+        },
+        action_class="C",
+        handler=_tool_run_shell,
+    ))
+
     return reg
 
 
@@ -1364,3 +1400,299 @@ def _tool_move_file(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
         "dst": _rel(dst, ctx.workspace_root),
         "moved": True,
     })
+
+
+# ---------------------------------------------------------------------------
+# Stage 3: execution
+# ---------------------------------------------------------------------------
+
+_SENSITIVE_ENV_PATTERNS = (
+    "KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH",
+    "COOKIE", "SESSION", "PRIVATE", "AWS_", "GCP_", "AZURE_", "OPENAI",
+    "ANTHROPIC", "OPENCODE", "SSH_", "GITHUB_TOKEN", "GH_TOKEN", "NPM_TOKEN",
+    "PYPI_TOKEN", "APIKEY", "API_KEY", "ACCESS_KEY", "CLIENT_SECRET",
+)
+_SAFE_ENV_KEEP = {
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE",
+    "TERM", "TMPDIR", "TMP", "TEMP", "PWD", "OLDPWD", "VIRTUAL_ENV",
+    "PYTHONPATH", "PYTHONIOENCODING", "PYTHONUTF8", "COLORTERM", "NO_COLOR",
+    "CI", "PAGER", "GIT_PAGER", "EDITOR",
+}
+
+
+def _sanitize_env(extra_allow: set[str] | None = None) -> dict[str, str]:
+    env: dict[str, str] = {}
+    extra_allow = extra_allow or set()
+    for k, v in os.environ.items():
+        ku = k.upper()
+        if k in extra_allow or k in _SAFE_ENV_KEEP:
+            # still block if it looks obviously sensitive
+            if any(p in ku for p in ("SECRET", "TOKEN", "PASSWORD", "PRIVATE_KEY", "CREDENTIAL")) and k not in ("GIT_PAGER",):
+                continue
+            env[k] = v
+            continue
+        if any(p in ku for p in _SENSITIVE_ENV_PATTERNS):
+            continue
+        # default: keep non-sensitive-looking vars (like HOSTNAME) but be cautious
+        # keep only relatively safe names
+        if ku.startswith(("LC_", "XDG_", "LESS", "PIP_", "UV_", "NODE_", "NPM_CONFIG_CACHE")):
+            env[k] = v
+            continue
+        # drop unknown by default? safer to keep basic ones; drop others
+        # allow common benign vars
+        if re.fullmatch(r"[A-Z_][A-Z0-9_]*", ku) and len(ku) <= 64:
+            # skip if looks sensitive-ish
+            # keep if simple benign
+            if ku in {"DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"}:
+                continue
+            # allow common dev vars that are not secrets
+            if ku.startswith(("CARGO_", "RUSTUP_", "GOPATH", "GOROOT")):
+                env[k] = v
+    # ensure basics
+    env["PAGER"] = "cat"
+    env["GIT_PAGER"] = "cat"
+    env.setdefault("PATH", os.environ.get("PATH", ""))
+    env.setdefault("HOME", os.environ.get("HOME", ""))
+    env.setdefault("LANG", os.environ.get("LANG", "C.UTF-8"))
+    return env
+
+
+def _read_limited_output(proc: subprocess.Popen, max_bytes: int, timeout: int) -> tuple[str, str, bool, bool]:
+    """Read stdout/stderr with byte cap during execution. Returns (out, err, truncated, timed_out)."""
+    import selectors
+    sel = selectors.DefaultSelector()
+    assert proc.stdout is not None
+    assert proc.stderr is not None
+    # make non-blocking
+    os.set_blocking(proc.stdout.fileno(), False)
+    os.set_blocking(proc.stderr.fileno(), False)
+    sel.register(proc.stdout, selectors.EVENT_READ, "stdout")
+    sel.register(proc.stderr, selectors.EVENT_READ, "stderr")
+    out_parts: list[bytes] = []
+    err_parts: list[bytes] = []
+    total = 0
+    truncated = False
+    deadline = time.monotonic() + timeout
+    timed_out = False
+    while sel.get_map():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            timed_out = True
+            break
+        events = sel.select(timeout=min(0.2, remaining))
+        if not events:
+            if proc.poll() is not None:
+                # drain remaining
+                pass
+            # loop again to check timeout/poll
+            if proc.poll() is not None and not events:
+                # one more non-blocking drain
+                for key in list(sel.get_map().values()):
+                    try:
+                        chunk = os.read(key.fileobj.fileno(), 65536)
+                    except Exception:
+                        chunk = b""
+                    if chunk:
+                        if total < max_bytes:
+                            take = chunk[: max_bytes - total]
+                            if key.data == "stdout":
+                                out_parts.append(take)
+                            else:
+                                err_parts.append(take)
+                            total += len(take)
+                            if len(take) < len(chunk):
+                                truncated = True
+                        else:
+                            truncated = True
+                break
+            continue
+        for key, _ in events:
+            try:
+                chunk = os.read(key.fileobj.fileno(), 65536)
+            except BlockingIOError:
+                continue
+            except Exception:
+                chunk = b""
+            if not chunk:
+                try:
+                    sel.unregister(key.fileobj)
+                except Exception:
+                    pass
+                continue
+            if total < max_bytes:
+                take = chunk[: max_bytes - total]
+                if key.data == "stdout":
+                    out_parts.append(take)
+                else:
+                    err_parts.append(take)
+                total += len(take)
+                if len(take) < len(chunk):
+                    truncated = True
+                    # keep draining to avoid blocking but discard
+            else:
+                truncated = True
+                # discard
+        if proc.poll() is not None and not sel.get_map():
+            break
+    # final drain
+    for stream, parts, name in ((proc.stdout, out_parts, "stdout"), (proc.stderr, err_parts, "stderr")):
+        try:
+            while True:
+                chunk = os.read(stream.fileno(), 65536)
+                if not chunk:
+                    break
+                if total < max_bytes:
+                    take = chunk[: max_bytes - total]
+                    parts.append(take)
+                    total += len(take)
+                    if len(take) < len(chunk):
+                        truncated = True
+                else:
+                    truncated = True
+        except Exception:
+            pass
+    try:
+        sel.close()
+    except Exception:
+        pass
+    return (
+        b"".join(out_parts).decode("utf-8", errors="replace"),
+        b"".join(err_parts).decode("utf-8", errors="replace"),
+        truncated,
+        timed_out,
+    )
+
+
+def _kill_process_group(proc: subprocess.Popen) -> None:
+    try:
+        pgid = os.getpgid(proc.pid)
+    except Exception:
+        pgid = None
+    try:
+        if pgid is not None:
+            os.killpg(pgid, 15)
+        else:
+            proc.terminate()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=2)
+    except Exception:
+        try:
+            if pgid is not None:
+                os.killpg(pgid, 9)
+            else:
+                proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+
+
+def _run_exec(argv: list[str], cwd: Path, ctx: ToolContext, *, shell: bool = False,
+              command_str: str | None = None) -> dict[str, Any]:
+    root = ctx.workspace_root.resolve()
+    # validate cwd
+    try:
+        cwd_real = cwd.resolve()
+    except Exception as e:
+        return err("invalid_path", "cwd inválido", {"error": str(e)})
+    if not _is_under(root, cwd_real):
+        return err("path_escape", "cwd fora do workspace", {"cwd": str(cwd)})
+    if not cwd_real.exists() or not cwd_real.is_dir():
+        return err("not_found", "cwd não existe", {"cwd": str(cwd)})
+
+    env = _sanitize_env()
+    timeout = max(1, int(ctx.command_timeout_seconds))
+    try:
+        if shell:
+            proc = subprocess.Popen(
+                command_str or "",
+                cwd=str(cwd_real),
+                shell=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                stdin=subprocess.DEVNULL,
+                env=env,
+                start_new_session=True,
+                text=False,
+            )
+        else:
+            proc = subprocess.Popen(
+                argv,
+                cwd=str(cwd_real),
+                shell=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                stdin=subprocess.DEVNULL,
+                env=env,
+                start_new_session=True,
+                text=False,
+            )
+    except FileNotFoundError as e:
+        return err("command_not_found", f"comando não encontrado: {e}", {"argv": argv})
+    except Exception as e:
+        return err("exec_error", f"falha ao executar: {e}", {"argv": argv})
+
+    try:
+        out, err_out, truncated, timed_out = _read_limited_output(proc, ctx.max_output_bytes, timeout)
+        if timed_out:
+            _kill_process_group(proc)
+            try:
+                proc.wait(timeout=1)
+            except Exception:
+                pass
+            return err("timeout", f"comando excedeu timeout de {timeout}s", {
+                "argv": argv if not shell else None,
+                "command": command_str if shell else None,
+                "stdout": out,
+                "stderr": err_out,
+                "truncated": truncated,
+                "timeout_seconds": timeout,
+            })
+
+        try:
+            exit_code = proc.wait(timeout=1)
+        except Exception:
+            _kill_process_group(proc)
+            try:
+                exit_code = proc.wait(timeout=2)
+            except Exception:
+                exit_code = -1
+
+        return ok({
+            "exit_code": exit_code,
+            "stdout": out,
+            "stderr": err_out,
+            "truncated": truncated,
+            "timed_out": False,
+        })
+    finally:
+        for s in (proc.stdout, proc.stderr):
+            try:
+                if s:
+                    s.close()
+            except Exception:
+                pass
+
+
+def _tool_run_command(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    argv = args.get("argv")
+    if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
+        return err("invalid_args", "argv deve ser lista de strings não vazia")
+    cwd_raw = args.get("cwd", ".")
+    cwd = resolve_workspace_path(cwd_raw, ctx, for_write=False)
+    return _run_exec(argv, cwd, ctx, shell=False)
+
+
+def _tool_run_shell(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    command = args.get("command")
+    if not isinstance(command, str) or not command.strip():
+        return err("invalid_args", "command deve ser string não vazia")
+    cwd_raw = args.get("cwd", ".")
+    cwd = resolve_workspace_path(cwd_raw, ctx, for_write=False)
+    # run_shell exists but is class C + always requires approval at policy layer.
+    # We still execute when called (policy enforces gating).
+    return _run_exec([], cwd, ctx, shell=True, command_str=command)
