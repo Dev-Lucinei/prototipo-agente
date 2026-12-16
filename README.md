@@ -120,14 +120,19 @@ OPENCODE_BIN=~/.opencode/bin/opencode python3 run.py serve
 ## Testes e benchmark
 
 ```bash
-python3 -m unittest discover -s tests -v      # suíte completa (183 testes)
+python3 -m unittest discover -s tests -v      # suíte completa (189 testes)
 python3 scripts/bench_autossuficiencia.py 2   # benchmark A-E real, 2 rodadas
+python3 scripts/bench_autossuficiencia.py 2 --resume  # retoma do checkpoint
 ```
 
 Os testes de unidade usam cérebro fake/mock determinístico; o modo normal é
 sempre OpenCode (`--brain mock` existe só para teste/demonstração offline).
 O benchmark usa o cérebro OpenCode real em repositórios temporários e exige
-evidência de ferramentas na auditoria (`state/events.jsonl`).
+evidência de ferramentas na auditoria (`state/events.jsonl`). Se a cota do
+provedor acabar no meio, ele para na hora (sem rodar os cenários restantes
+contra a mesma parede) e grava os cenários aprovados em
+`bench_checkpoint.json`; `--resume` pula os aprovados da mesma rodada, mas
+só enquanto o HEAD for o mesmo — código mudou, a evidência antiga não vale.
 
 ## O que já funciona
 

@@ -271,33 +271,105 @@ def scenario_e():
 
 
 SCENARIOS = [scenario_a, scenario_b, scenario_c, scenario_d, scenario_e]
+SCENARIO_NAMES = ["A_bugfix", "B_feature", "C_refactor", "D_autocorrecao",
+                  "E_blocked_honesto"]
+CHECKPOINT_PATH = REPO / "bench_checkpoint.json"
+
+
+def is_quota_error(error) -> bool:
+    """Erro de cota/indisponibilidade do provedor (não é falha do agente)."""
+    low = str(error or "").lower()
+    return (("free usage limit" in low) or ("free_limit" in low)
+            or ("free-limit" in low) or ("model is unavailable" in low))
+
+
+def _git_head() -> str:
+    try:
+        r = subprocess.run(["git", "rev-parse", "HEAD"], cwd=REPO,
+                           capture_output=True, text=True, timeout=10)
+        return r.stdout.strip() or "sem-git"
+    except Exception:
+        return "sem-git"
+
+
+def load_checkpoint(path: Path, head: str) -> dict:
+    """Checkpoint só vale para o mesmo HEAD: código mudou, evidência antiga
+    não prova o código novo."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        data = None
+    if not isinstance(data, dict) or data.get("head") != head:
+        return {"head": head, "rounds": {}}
+    data.setdefault("rounds", {})
+    return data
+
+
+def save_checkpoint(path: Path, data: dict) -> None:
+    Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=2),
+                          encoding="utf-8")
+
+
+def pending_scenarios(names: list, checkpoint: dict, rnd: int) -> list:
+    done = checkpoint.get("rounds", {}).get(str(rnd), {})
+    return [n for n in names
+            if not (isinstance(done.get(n), dict) and done[n].get("passed"))]
 
 
 def main():
-    rounds = int(sys.argv[1]) if len(sys.argv) > 1 else 1
+    args = [a for a in sys.argv[1:] if a != "--resume"]
+    resume = "--resume" in sys.argv[1:]
+    rounds = int(args[0]) if args else 1
     print(f"OPENCODE_MODELS={os.environ.get('OPENCODE_MODELS', '')}")
+    head = _git_head()
+    checkpoint = (load_checkpoint(CHECKPOINT_PATH, head) if resume
+                  else {"head": head, "rounds": {}})
+    if resume:
+        print(f"Resume: checkpoint HEAD={head[:12]}, "
+              f"cenários aprovados serão pulados.")
     all_rounds = []
+    quota_dead = False
     for rnd in range(1, rounds + 1):
         print(f"\n{'='*60}\nRODADA {rnd}\n{'='*60}")
+        saved = checkpoint["rounds"].setdefault(str(rnd), {})
         round_results = []
-        for sc in SCENARIOS:
+        for name, sc in zip(SCENARIO_NAMES, SCENARIOS):
+            if name not in pending_scenarios(SCENARIO_NAMES, checkpoint, rnd):
+                rec = saved[name]
+                print(f"\n--- {sc.__name__} --- (checkpoint: já aprovado, pulando)")
+                round_results.append(rec)
+                continue
             print(f"\n--- {sc.__name__} ---")
             try:
                 rec = sc()
             except Exception as e:
-                rec = {"name": sc.__name__, "passed": False, "error": str(e)}
+                rec = {"name": name, "passed": False, "error": str(e)}
+            rec["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
             round_results.append(rec)
             print(json.dumps({k: v for k, v in rec.items() if k != 'files_after'},
                              ensure_ascii=False, indent=2))
-            if not rec.get("passed"):
+            if rec.get("passed"):
+                saved[name] = rec
+                save_checkpoint(CHECKPOINT_PATH, checkpoint)
+            else:
                 print(f">>> FALHOU: {rec.get('name')}")
+                if is_quota_error(rec.get("error")):
+                    # Cota é da conta: os cenários restantes só repetiriam
+                    # a rotação de modelos contra a mesma parede.
+                    print(">>> COTA ESGOTADA: interrompendo sem rodar os "
+                          "cenários restantes. Aprovados ficam no checkpoint; "
+                          "retome com --resume quando houver cérebro.")
+                    quota_dead = True
+                    break
         all_rounds.append(round_results)
+        if quota_dead:
+            break
         if not all(r.get("passed") for r in round_results):
             print(f"\nRODADA {rnd}: FALHOU - interrompendo para correção de runtime")
             break
     print("\n=== RESUMO ===")
     for i, rr in enumerate(all_rounds, 1):
-        ok = all(r.get("passed") for r in rr)
+        ok = len(rr) == len(SCENARIOS) and all(r.get("passed") for r in rr)
         print(f"Rodada {i}: {'PASSOU' if ok else 'FALHOU'}")
         for r in rr:
             print(f"  {'OK' if r.get('passed') else 'XX'} {r.get('name')} "
@@ -309,14 +381,11 @@ def main():
     out.write_text(json.dumps(all_rounds, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"Resultados salvos em {out}")
     errors = [str(r.get("error") or "") for rr in all_rounds for r in rr if r.get("error")]
-    def _quota_error(e: str) -> bool:
-        low = e.lower()
-        return (("free usage limit" in low) or ("free_limit" in low)
-                or ("free-limit" in low) or ("model is unavailable" in low))
-    if errors and all(_quota_error(e) for e in errors):
+    if errors and all(is_quota_error(e) for e in errors):
         print("BLOQUEIO: provider.free-limit em todos os modelos free; pare sem ciclos.")
-    return 0 if (all(all(r.get("passed") for r in rr) for rr in all_rounds)
-                 and len(all_rounds) == rounds) else 1
+    return 0 if (len(all_rounds) == rounds and all(
+        len(rr) == len(SCENARIOS) and all(r.get("passed") for r in rr)
+        for rr in all_rounds)) else 1
 
 
 if __name__ == "__main__":

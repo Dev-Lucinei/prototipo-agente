@@ -4,3 +4,4 @@ home/state/
 home/agents/
 *.zip
 bench_results.json
+bench_checkpoint.json
