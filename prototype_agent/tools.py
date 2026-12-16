@@ -926,4 +926,441 @@ def build_default_registry() -> ToolRegistry:
         handler=_tool_submit_result,
     ))
 
+    # Stage 2: escrita/patch (B) e delete/move (C)
+    reg.register(ToolSpec(
+        name="write_file",
+        description="Escreve arquivo de texto de forma atômica (cria/overwrite).",
+        schema={
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "content": {"type": "string"},
+            },
+            "required": ["path", "content"],
+            "additionalProperties": False,
+        },
+        action_class="B",
+        handler=_tool_write_file,
+    ))
+
+    reg.register(ToolSpec(
+        name="edit_file",
+        description="Substitui ocorrência única exata em arquivo de texto (atômico).",
+        schema={
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "old_string": {"type": "string"},
+                "new_string": {"type": "string"},
+            },
+            "required": ["path", "old_string", "new_string"],
+            "additionalProperties": False,
+        },
+        action_class="B",
+        handler=_tool_edit_file,
+    ))
+
+    reg.register(ToolSpec(
+        name="apply_patch",
+        description="Aplica unified diff validando tudo antes; atômico com rollback.",
+        schema={
+            "type": "object",
+            "properties": {
+                "patch": {"type": "string", "minLength": 1},
+            },
+            "required": ["patch"],
+            "additionalProperties": False,
+        },
+        action_class="B",
+        handler=_tool_apply_patch,
+    ))
+
+    reg.register(ToolSpec(
+        name="delete_file",
+        description="Remove arquivo (classe C, requer aprovação).",
+        schema={
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+        action_class="C",
+        handler=_tool_delete_file,
+    ))
+
+    reg.register(ToolSpec(
+        name="move_file",
+        description="Move/renomeia arquivo (classe C, requer aprovação).",
+        schema={
+            "type": "object",
+            "properties": {
+                "src": {"type": "string"},
+                "dst": {"type": "string"},
+            },
+            "required": ["src", "dst"],
+            "additionalProperties": False,
+        },
+        action_class="C",
+        handler=_tool_move_file,
+    ))
+
     return reg
+
+
+# ---------------------------------------------------------------------------
+# Stage 2: write / edit / patch / delete / move
+# ---------------------------------------------------------------------------
+
+def _atomic_write(path: Path, content: str, *, make_dirs: bool = True) -> None:
+    if make_dirs:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".tmp-{os.getpid()}-{os.urandom(4).hex()}"
+    try:
+        with tmp.open("w", encoding="utf-8", newline="") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except Exception:
+            pass
+        raise
+
+
+def _tool_write_file(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    raw = args["path"]
+    content = args["content"]
+    path = resolve_workspace_path(raw, ctx, for_write=True)
+    # don't overwrite a symlink (resolve_workspace_path already checked escape, but be safe)
+    if path.exists() and path.is_symlink():
+        real = path.resolve()
+        if not _is_under(ctx.workspace_root.resolve(), real):
+            return err("path_escape", "symlink aponta para fora do workspace", {"path": raw})
+        # also refuse to write through symlink even inside? safer to refuse symlink targets
+        return err("symlink_target", "não é permitido escrever através de symlink", {"path": raw})
+    if path.exists() and path.is_dir():
+        return err("is_directory", "caminho é um diretório", {"path": raw})
+    # binary content guard (text tool)
+    if "\x00" in content:
+        return err("binary_content", "conteúdo binário não suportado", {"path": raw})
+    _atomic_write(path, content)
+    return ok({"path": _rel(path, ctx.workspace_root), "bytes_written": len(content.encode("utf-8"))})
+
+
+def _tool_edit_file(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    raw = args["path"]
+    old = args["old_string"]
+    new = args["new_string"]
+    if old == new:
+        return err("invalid_args", "old_string e new_string devem ser diferentes")
+    path = resolve_workspace_path(raw, ctx, for_write=True)
+    if not path.exists():
+        return err("not_found", "arquivo não encontrado", {"path": raw})
+    if not path.is_file():
+        return err("not_a_file", "caminho não é arquivo regular", {"path": raw})
+    if path.is_symlink():
+        return err("symlink_target", "não é permitido editar através de symlink", {"path": raw})
+    if is_probably_binary(path):
+        return err("binary_file", "arquivo binário não suportado", {"path": raw})
+    original = path.read_text(encoding="utf-8", errors="replace")
+    count = original.count(old)
+    if count == 0:
+        return err("not_found_match", "old_string não encontrada", {"path": raw})
+    if count > 1:
+        return err("ambiguous_match", f"old_string encontrada {count} vezes; deve ser única", {"path": raw, "count": count})
+    updated = original.replace(old, new, 1)
+    _atomic_write(path, updated)
+    return ok({"path": _rel(path, ctx.workspace_root), "replacements": 1})
+
+
+@dataclass
+class _Hunk:
+    old_start: int
+    old_count: int
+    new_start: int
+    new_count: int
+    lines: list[str]  # includes prefix ' ', '-', '+'
+
+
+@dataclass
+class _PatchFile:
+    old_path: str | None
+    new_path: str | None
+    hunks: list[_Hunk] = field(default_factory=list)
+    raw_headers: list[str] = field(default_factory=list)
+
+
+def _parse_unified_patch(patch: str) -> list[_PatchFile]:
+    lines = patch.splitlines()
+    i = 0
+    files: list[_PatchFile] = []
+    # reject binary/mode change markers globally
+    for line in lines:
+        if line.startswith("GIT binary patch") or line.startswith("Binary files "):
+            raise ToolError("invalid_patch", "patch binário não suportado")
+        if line.startswith("old mode ") or line.startswith("new mode "):
+            raise ToolError("invalid_patch", "mudança de modo não suportada")
+        if line.startswith("similarity index ") or line.startswith("dissimilarity index "):
+            # rename/copy metadata - allowed to parse but path checks will apply; mode changes already blocked
+            pass
+        if line.startswith("rename from ") or line.startswith("rename to ") or line.startswith("copy from ") or line.startswith("copy to "):
+            pass
+    while i < len(lines):
+        line = lines[i]
+        if line.startswith("--- "):
+            old_path = line[4:].strip()
+            i += 1
+            if i >= len(lines) or not lines[i].startswith("+++ "):
+                raise ToolError("invalid_patch", "patch inválido: esperado '+++' após '---'")
+            new_path = lines[i][4:].strip()
+            i += 1
+            pf = _PatchFile(old_path=old_path, new_path=new_path)
+            # parse hunks
+            while i < len(lines):
+                if lines[i].startswith("--- "):
+                    break
+                if lines[i].startswith("diff --git "):
+                    break
+                if lines[i].startswith("@@ "):
+                    m = re.match(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", lines[i])
+                    if not m:
+                        raise ToolError("invalid_patch", f"hunk header inválido: {lines[i]}")
+                    old_start = int(m.group(1))
+                    old_count = int(m.group(2) if m.group(2) is not None else "1")
+                    new_start = int(m.group(3))
+                    new_count = int(m.group(4) if m.group(4) is not None else "1")
+                    i += 1
+                    hunk_lines = []
+                    while i < len(lines):
+                        hl = lines[i]
+                        if hl.startswith("@@ ") or hl.startswith("--- ") or hl.startswith("diff --git "):
+                            break
+                        if hl.startswith("\\ No newline at end of file"):
+                            hunk_lines.append(hl)
+                            i += 1
+                            break
+                        if hl.startswith(("+", "-", " ")):
+                            hunk_lines.append(hl)
+                            i += 1
+                            continue
+                        if hl == "":
+                            # could be an empty context line in some diffs; treat as context if plausible
+                            # but standard unified diff uses ' ' for empty context
+                            # treat as end of hunk/file
+                            break
+                        # unknown line inside hunk
+                        break
+                    pf.hunks.append(_Hunk(old_start, old_count, new_start, new_count, hunk_lines))
+                    continue
+                # skip other headers between files
+                if line.startswith("diff --git "):
+                    break
+                i += 1
+            if not pf.hunks:
+                raise ToolError("invalid_patch", "patch inválido: arquivo sem hunks")
+            files.append(pf)
+            continue
+        elif line.startswith("diff --git "):
+            # consume headers until --- or next diff
+            i += 1
+            while i < len(lines) and not lines[i].startswith("--- ") and not lines[i].startswith("diff --git "):
+                # detect binary/mode in this block
+                hl = lines[i]
+                if hl.startswith("GIT binary patch") or hl.startswith("Binary files "):
+                    raise ToolError("invalid_patch", "patch binário não suportado")
+                if hl.startswith("old mode ") or hl.startswith("new mode "):
+                    raise ToolError("invalid_patch", "mudança de modo não suportada")
+                i += 1
+            continue
+        else:
+            i += 1
+    if not files:
+        raise ToolError("invalid_patch", "nenhum arquivo encontrado no patch")
+    return files
+
+
+def _norm_patch_path(p: str) -> str | None:
+    p = p.strip()
+    if p == "/dev/null":
+        return None
+    # strip a/ b/ prefixes
+    if p.startswith("a/") or p.startswith("b/"):
+        p = p[2:]
+    return p
+
+
+def _apply_hunks(original: str, hunks: list[_Hunk]) -> str:
+    # work on lines without losing final newline info
+    orig_lines = original.splitlines(keepends=True)
+    # normalize to no-trailing-newline representation for matching
+    def strip_nl(s: str) -> str:
+        if s.endswith("\r\n"):
+            return s[:-2]
+        if s.endswith("\n") or s.endswith("\r"):
+            return s[:-1]
+        return s
+
+    # build a mutable list of line contents (without nl)
+    cur = [strip_nl(l) for l in orig_lines]
+    had_final_nl = original.endswith("\n") or original.endswith("\r\n")
+    # but easier to track via splitlines and reconstruct
+    offset = 0
+    for hunk in hunks:
+        # determine expected slice
+        idx = hunk.old_start - 1 + offset
+        # collect expected/old and new from hunk lines (ignore no-newline marker for matching)
+        old_lines = []
+        new_lines = []
+        for hl in hunk.lines:
+            if hl.startswith("\\ No newline at end of file"):
+                continue
+            prefix = hl[:1]
+            content = hl[1:]
+            if prefix == " ":
+                old_lines.append(content)
+                new_lines.append(content)
+            elif prefix == "-":
+                old_lines.append(content)
+            elif prefix == "+":
+                new_lines.append(content)
+        # verify
+        actual = cur[idx:idx + len(old_lines)]
+        if actual != old_lines:
+            raise ToolError("patch_mismatch", "hunk não confere com o arquivo alvo", {
+                "expected_at": hunk.old_start,
+                "expected": old_lines[:5],
+                "actual": actual[:5],
+            })
+        cur[idx:idx + len(old_lines)] = new_lines
+        offset += len(new_lines) - len(old_lines)
+    # reconstruct; preserve original final newline behavior when possible
+    if not cur:
+        return ""
+    # decide final newline: if patch touched last line via no-newline marker, honor it
+    # Simple approach: use '\n' line endings, preserve final newline if original had it unless patch indicates otherwise
+    # Check last hunk for no-newline marker
+    last_marker = None
+    for hunk in hunks:
+        for hl in hunk.lines:
+            if hl.startswith("\\ No newline at end of file"):
+                # if marker appears after '+' lines at end, means no newline
+                last_marker = "no"
+    # default: keep final newline if original had one
+    result = "\n".join(cur)
+    if last_marker == "no":
+        return result
+    # if original had final newline or result is non-empty, add newline
+    if had_final_nl or original == "":
+        result = result + "\n"
+    else:
+        # original had no final newline
+        # if we ended up adding lines, keep no-final-newline only if marker said so; otherwise default to newline
+        result = result + "\n"
+    return result
+
+
+def _tool_apply_patch(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    patch_text = args["patch"]
+    if not isinstance(patch_text, str) or not patch_text.strip():
+        return err("invalid_patch", "patch vazio")
+    files = _parse_unified_patch(patch_text)
+    root = ctx.workspace_root.resolve()
+
+    # validate and compute new contents before applying anything
+    planned: list[tuple[Path, str, str]] = []  # (path, original, new)
+    seen_paths: set[str] = set()
+    for pf in files:
+        old_p = _norm_patch_path(pf.old_path) if pf.old_path else None
+        new_p = _norm_patch_path(pf.new_path) if pf.new_path else None
+        # determine target path
+        target_raw = new_p or old_p
+        if not target_raw:
+            return err("invalid_patch", "patch sem caminho de arquivo alvo")
+        if old_p and new_p and old_p != new_p:
+            # rename/move not supported in this minimal tool
+            return err("invalid_patch", "renomeação/mudança de caminho não suportada por apply_patch; use move_file", {"from": old_p, "to": new_p})
+        # reject absolute/traversal via resolver
+        target = resolve_workspace_path(target_raw, ctx, for_write=True)
+        rel = _rel(target, root)
+        if rel in seen_paths:
+            return err("invalid_patch", "arquivo duplicado no patch", {"path": rel})
+        seen_paths.add(rel)
+        # reject symlink target
+        if target.exists() and target.is_symlink():
+            return err("symlink_target", "não é permitido aplicar patch em symlink", {"path": target_raw})
+        # reject binary
+        if target.exists() and is_probably_binary(target):
+            return err("binary_file", "patch em arquivo binário não suportado", {"path": target_raw})
+        # creation / deletion
+        is_create = old_p is None
+        is_delete = new_p is None
+        if is_create or is_delete:
+            return err("invalid_patch", "criação/deleção por patch não suportada; use write_file/delete_file", {"path": target_raw})
+        if not target.exists():
+            return err("not_found", "arquivo alvo do patch não existe", {"path": target_raw})
+        original = target.read_text(encoding="utf-8", errors="replace")
+        new_content = _apply_hunks(original, pf.hunks)
+        if "\x00" in new_content:
+            return err("binary_content", "resultado do patch seria binário", {"path": target_raw})
+        planned.append((target, original, new_content))
+
+    # apply atomically with rollback
+    applied: list[tuple[Path, str]] = []
+    try:
+        for path, original, new_content in planned:
+            _atomic_write(path, new_content)
+            applied.append((path, original))
+    except Exception as e:
+        # rollback
+        for path, original in reversed(applied):
+            try:
+                _atomic_write(path, original)
+            except Exception:
+                pass
+        return err("patch_apply_failed", f"falha ao aplicar patch: {e}")
+
+    return ok({
+        "files_changed": [_rel(p, root) for p, _, _ in planned],
+        "hunks_applied": sum(len(pf.hunks) for pf in files),
+    })
+
+
+def _tool_delete_file(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    raw = args["path"]
+    path = resolve_workspace_path(raw, ctx, for_write=True)
+    if not path.exists():
+        return err("not_found", "arquivo não encontrado", {"path": raw})
+    if path.is_dir():
+        return err("is_directory", "remoção de diretório não suportada; informe arquivo", {"path": raw})
+    if path.is_symlink():
+        # removing a symlink itself is a file operation; allow only if link is inside workspace
+        # resolve_workspace_path already blocked escape; but we should not follow it
+        pass
+    path.unlink()
+    return ok({"path": _rel(path, ctx.workspace_root), "deleted": True})
+
+
+def _tool_move_file(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    src_raw = args["src"]
+    dst_raw = args["dst"]
+    src = resolve_workspace_path(src_raw, ctx, for_write=True)
+    dst = resolve_workspace_path(dst_raw, ctx, for_write=True)
+    if not src.exists():
+        return err("not_found", "origem não encontrada", {"path": src_raw})
+    if src.is_dir():
+        return err("is_directory", "mover diretório não suportado nesta ferramenta", {"path": src_raw})
+    if dst.exists() and dst.is_dir():
+        return err("is_directory", "destino é um diretório existente", {"path": dst_raw})
+    if src.is_symlink() or (dst.exists() and dst.is_symlink()):
+        return err("symlink_target", "não é permitido mover symlink", {"src": src_raw, "dst": dst_raw})
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    # atomic within same fs
+    os.replace(src, dst)
+    return ok({
+        "src": _rel(src, ctx.workspace_root),
+        "dst": _rel(dst, ctx.workspace_root),
+        "moved": True,
+    })
