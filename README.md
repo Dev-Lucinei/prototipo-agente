@@ -124,11 +124,14 @@ Os testes usam um cérebro mock; o modo normal é sempre OpenCode
 - Event log unificado JSONL (`state/events.jsonl`) para cérebro/gates/cleanup/
   delegação, com idempotência por `event_id`, resumo consultável e filtro de
   conteúdo sensível (ver `FASE-9.md`).
+- Delegação real a subagente OpenCode via API local (`POST /api/session`,
+  `POST /api/session/{id}/prompt`), com gate de política, validação de resumo,
+  timeout e auditoria (ver `FASE-10.md`).
 - Chat web e API HTTP locais (`GET /api/status`, `POST /api/chat`).
 
 ## Próximos passos sugeridos
 
 1. Canal WhatsApp ligado à mesma sessão e memória.
-2. Delegação real a subagentes OpenCode (com contrato/gate/eventos), já com base de contrato/política/log pronta.
-3. Conectores (e-mail, calendário, navegador) com aprovação por ação.
-4. Empacotar a célula (container) separando imagem do runtime e volume da casa.
+2. Conectores (e-mail, calendário, navegador) com aprovação por ação.
+3. Empacotar a célula (container) separando imagem do runtime e volume da casa.
+4. Integrar delegação ao fluxo de chat/CLI com seleção automática de subagente.

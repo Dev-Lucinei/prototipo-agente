@@ -93,6 +93,16 @@ def evaluate_action(action: str, command: str | None = None,
                               reason="escrita local reversível (memória)",
                               command=command, detail=detail)
 
+    if action in {"delegation", "subagent"}:
+        decision = PolicyDecision(
+            action=action, action_class=ActionClass.B, allowed=True,
+            requires_approval=False,
+            reason="delegação local a subagente (auditada, com contrato)",
+            command=command, detail=detail)
+        if approved:
+            return decision
+        return decision
+
     if action == "shell":
         decision = _classify_shell(command)
         if decision.action_class == ActionClass.C and approved:

@@ -13,6 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from .core import AgentHome, MemoryStore, Session, cleanup_sessions, utcnow
+from .delegation import OpenCodeDelegationClient
 from .events import EventLog
 from .executor import CommandDenied, Executor
 from .model import BrainUnavailable, MockBrain, OpenCodeBrain
@@ -193,6 +194,73 @@ class AgentDaemon:
         path = self.home.root / "state" / "heartbeat.json"
         path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
         return state
+
+    def delegate_task(self, task: str, base_url: str, timeout: float = 30.0,
+                      title: str | None = None, approved_id: str | None = None,
+                      session_id: str = "default") -> dict:
+        """Delega tarefa a um subagente OpenCode via API local, com gate/contrato/eventos."""
+        approved = bool(approved_id and approved_id in self._approved_ids)
+        decision = self.policy.evaluate("delegation", detail="subagent_delegation", approved=approved)
+        if decision.requires_approval and not decision.allowed:
+            import uuid as _uuid
+            approval_id = "apr-" + _uuid.uuid4().hex[:10]
+            self._pending_approvals[approval_id] = {
+                "approval_id": approval_id,
+                "action": decision.action,
+                "action_class": decision.action_class.value,
+                "reason": decision.reason,
+                "session_id": session_id,
+                "created_at": utcnow(),
+                "approved": False,
+            }
+            self._log_policy_decision({
+                **decision.to_record(),
+                "decision": "blocked",
+                "approval_id": approval_id,
+                "session_id": session_id,
+            })
+            self.event_log.append("delegation", {
+                "session_id": session_id,
+                "outcome": "blocked",
+                "approval_id": approval_id,
+            })
+            return {"ok": False, "blocked": True, "approval_id": approval_id,
+                    "reason": decision.reason, "action_class": decision.action_class.value}
+
+        self._log_policy_decision({
+            **decision.to_record(),
+            "decision": "allowed_by_approval" if (approved and decision.action_class.value == "C") else "allowed",
+            "session_id": session_id,
+            **({"approval_id": approved_id} if approved_id else {}),
+        })
+        self.event_log.append("delegation", {
+            "session_id": session_id,
+            "outcome": "started",
+            "action_class": decision.action_class.value,
+        })
+
+        client = OpenCodeDelegationClient(base_url=base_url, timeout=timeout)
+        result = client.delegate(task, title=title)
+
+        outcome = "accepted" if result.ok else "rejected"
+        self.event_log.append("subagent_result", {
+            "session_id": session_id,
+            "subagent_session_id": result.session_id,
+            "outcome": outcome,
+            "summary_ok": result.summary_ok,
+            "status": result.status,
+            "error": (result.error or "")[:200] if result.error else None,
+        })
+        return {
+            "ok": result.ok,
+            "blocked": False,
+            "session_id": result.session_id,
+            "status": result.status,
+            "summary_ok": result.summary_ok,
+            "errors": result.errors,
+            "error": result.error,
+            "text": result.text,
+        }
 
     def cleanup_sessions(self, *, max_age_days=None, max_count=None,
                          active_session_ids=None, now=None,
