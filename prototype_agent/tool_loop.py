@@ -329,6 +329,17 @@ class ToolLoop:
                 if res.get("_cancelled"):
                     return ToolLoopResult(status="cancelled", summary="cancelado", observations=observations,
                                           iterations=iteration, submitted=self._submitted)
+                if res.get("_blocked"):
+                    code = res.get("_blocked")
+                    detail = res.get("message") or code
+                    tool = (res.get("details") or {}).get("tool")
+                    approval_id = res.get("_approval_id") or (res.get("details") or {}).get("approval_id")
+                    parts = [f"bloqueado ({code})"]
+                    if tool: parts.append(f"tool={tool}")
+                    if approval_id: parts.append(f"approval_id={approval_id}")
+                    parts.append(detail)
+                    return ToolLoopResult(status="blocked", summary="; ".join(parts),
+                                          observations=observations, iterations=iteration, submitted=False)
             # continue loop
         # limit reached
         return ToolLoopResult(status="incomplete", summary="limite de iterações atingido", observations=observations,
@@ -455,6 +466,7 @@ class ToolLoop:
                     approval_reason = approval_result.get("reason")
                 else:
                     approved = bool(approval_result)
+                    approval_id = None
                     approval_pending = False
                     approval_reason = None
                 if approved:
@@ -462,20 +474,36 @@ class ToolLoop:
                     fp2 = _approval_fingerprint(call.name, call.args, self.ctx)
                     if fp2 != fingerprint:
                         self._log("tool_call", {"tool": call.name, "action_class": spec.action_class, "ok": False, "error_code": "approval_invalidated", "approval": "invalidated", "approval_id": approval_id})
-                        return err("approval_invalidated", "aprovação invalidada: arquivo mudou entre aprovação e execução", {"tool": call.name, "approval_id": approval_id})
+                        r = err("approval_invalidated", "aprovação invalidada: arquivo mudou entre aprovação e execução", {"tool": call.name, "approval_id": approval_id})
+                        r["_blocked"] = "approval_invalidated"
+                        return r
                     decision = evaluate_tool_call(call.name, spec.action_class, self.config.mode,
                                                   sensitive=sensitive, approved=True)
                 else:
-                    code = "approval_required" if approval_pending else "approval_denied"
-                    msg = approval_reason or ("aprovação explícita pendente" if approval_pending else "aprovação negada")
-                    details = {"tool": call.name, "reason": decision.reason}
+                    # pending (daemon UI flow) é observação; negação explícita encerra tipado
+                    if approval_pending:
+                        code = "approval_required"
+                        msg = approval_reason or "aprovação explícita pendente"
+                        details = {"tool": call.name, "reason": decision.reason}
+                        if approval_id:
+                            details["approval_id"] = approval_id
+                        self._log("tool_call", {"tool": call.name, "action_class": spec.action_class, "ok": False, "error_code": code, "approval": "pending", "approval_id": approval_id})
+                        return err(code, msg, details)
+                    code = "approval_denied"
+                    msg = approval_reason or "aprovação negada"
+                    details = {"tool": call.name, "reason": decision.reason, "action_class": spec.action_class}
                     if approval_id:
                         details["approval_id"] = approval_id
-                    self._log("tool_call", {"tool": call.name, "action_class": spec.action_class, "ok": False, "error_code": code, "approval": "pending" if approval_pending else "denied", "approval_id": approval_id})
-                    return err(code, msg, details)
+                    self._log("tool_call", {"tool": call.name, "action_class": spec.action_class, "ok": False, "error_code": code, "approval": "denied", "approval_id": approval_id})
+                    r = err(code, msg, details)
+                    r["_blocked"] = code
+                    r["_approval_id"] = approval_id
+                    return r
             else:
-                self._log("tool_call", {"tool": call.name, "action_class": spec.action_class, "ok": False, "error_code": "approval_required", "approval": "required"})
-                return err("approval_required", decision.reason, {"tool": call.name, "action_class": spec.action_class})
+                self._log("tool_call", {"tool": call.name, "action_class": spec.action_class, "ok": False, "error_code": "approval_denied", "approval": "missing"})
+                r = err("approval_denied", "aprovação ausente: nenhum aprovador configurado", {"tool": call.name, "action_class": spec.action_class, "reason": decision.reason})
+                r["_blocked"] = "approval_denied"
+                return r
 
         if not decision.allowed:
             self._log("tool_call", {"tool": call.name, "action_class": spec.action_class, "ok": False, "error_code": "policy_denied"})

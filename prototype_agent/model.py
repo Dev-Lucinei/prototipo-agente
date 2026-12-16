@@ -359,81 +359,17 @@ class OpenCodeBrain:
 
 
 class MockBrain:
-    """Cérebro falso só para testes e demonstração offline."""
+    """Cérebro falso determinístico para testes/demonstração offline.
+
+    Não finge conclusão sem efeito verificável: ou dirige o ToolLoop com
+    roteiro determinístico (escrita real via ferramenta) ou retorna blocked
+    declarado quando não consegue executar a tarefa.
+    """
 
     name = "mock"
 
     def __init__(self, agent_name: str = "Tamakoshi"):
         self.agent_name = agent_name
-
-    def next_tool_response(self, messages: list[dict], tools_schema=None,
-                           session_key: str = "default", agent_name: str = "agente") -> dict:
-        """Retorna resposta de ferramenta via OpenCode usando protocolo de envelope JSON estrito.
-
-        Suporte nativo a tool_calls estruturadas do provedor: NÃO (esta integração usa
-        `opencode run --format json` textual). Protocolo oficial único: envelope JSON estrito
-        {"tool_calls":[{"name":"...","args":{...}}]}.
-        A resposta é validada pelo loop; texto fora do envelope vira observação de erro.
-        """
-        if shutil.which(self.binary) is None and not Path(self.binary).exists():
-            raise BrainUnavailable(
-                f"OpenCode não encontrado ({self.binary}). Instale o OpenCode ou "
-                "defina OPENCODE_BIN com o caminho do binário.")
-
-        prompt = self._prompt_for_tool_loop(messages, tools_schema=tools_schema, agent_name=agent_name)
-        last_error: BrainUnavailable | None = None
-        for model in self.models:
-            started = time.monotonic()
-            try:
-                text = self._run_text_prompt(prompt, model=model)
-            except BrainUnavailable as exc:
-                last_error = exc
-                continue
-            # devolve texto bruto; o ToolLoop valida o envelope estrito
-            self._log_attempt(session_key, model, "success", started)
-            return {"content": text}
-        raise last_error or BrainUnavailable("OpenCode indisponível")
-
-    def _prompt_for_tool_loop(self, messages: list[dict], tools_schema=None, agent_name: str = "agente") -> str:
-        lines = [
-            f"Você é o cérebro do agente {agent_name}.",
-            "Responda SOMENTE com um objeto JSON estrito no formato oficial:",
-            '{"tool_calls":[{"name":"NOME","args":{...}}]}',
-            "Não use texto livre. Não use o formato {\"tool\":...}.",
-            "Se houver observação de erro, corrija a chamada.",
-        ]
-        if tools_schema:
-            lines.append("")
-            lines.append("Ferramentas registradas (schema JSON):")
-            for t in tools_schema:
-                lines.append(f"- {t['name']} (classe {t.get('action_class','?')}): {t.get('description','')}")
-                lines.append(f"  schema: {json.dumps(t.get('input_schema',{}), ensure_ascii=False)}")
-        lines.append("")
-        lines.append("Conversa/observações:")
-        for m in messages:
-            role = m.get("role", "")
-            content = m.get("content", "")
-            lines.append(f"[{role}] {content}")
-        lines.append("")
-        lines.append("Responda agora apenas com o JSON do envelope tool_calls.")
-        return "\n".join(lines)
-
-    def _run_text_prompt(self, prompt: str, model: str | None = None) -> str:
-        command = self.build_command(prompt, opencode_session=None, model=model)
-        try:
-            completed = subprocess.run(
-                command, cwd=self.home_root, capture_output=True, text=True,
-                timeout=self.timeout, check=False)
-        except subprocess.TimeoutExpired as exc:
-            raise BrainUnavailable(f"OpenCode não respondeu em {self.timeout}s") from exc
-        text, _ = parse_opencode_events(completed.stdout)
-        error = parse_opencode_error(completed.stdout)
-        if error and not text:
-            raise BrainUnavailable(f"OpenCode retornou erro: {error}")
-        if completed.returncode != 0 and not text:
-            detail = (completed.stderr or completed.stdout).strip()[-500:]
-            raise BrainUnavailable(f"OpenCode falhou (exit {completed.returncode}): {detail}")
-        return text or completed.stdout.strip()
 
     def complete(self, system: str, messages: list[dict], agent_name: str,
                  session_key: str = "default") -> str:
@@ -442,13 +378,93 @@ class MockBrain:
         return (f"Sou {agent_name} (mock de teste). Recebi: “{last_user}”. "
                 "No modo normal, quem responde é o OpenCode.")
 
+    def _extract_write_task(self, text: str):
+        """Extrai (path, content) de tarefas simples de escrita.
+
+        Formatos aceitos (determinísticos):
+        - WRITE_FILE path=<p> content=<c>
+        - crie/escreva/criar/escrever arquivo <p> com conteudo/conteúdo <c>
+        """
+        import re
+        m = re.search(r"WRITE_FILE\s+path=(\S+)\s+content=(.+)$", text, re.DOTALL)
+        if m:
+            return m.group(1).strip(), m.group(2)
+        m = re.search(r"(?:crie|criar|escreva|escrever)\s+(?:o\s+)?arquivo\s+(\S+)\s+com\s+conte(?:u|ú)do\s+(.+)$", text, re.IGNORECASE | re.DOTALL)
+        if m:
+            return m.group(1).strip().strip('"\'') , m.group(2).strip().strip('"\'')
+        return None
+
     def next_tool_response(self, messages: list[dict], tools_schema=None) -> dict:
-        # Compatibilidade com ToolLoop: responde com envelope oficial de submit_result.
+        # Coleta observações e tarefa do usuário
         last_user = ""
-        for m in reversed(messages):
+        observations = []
+        for m in messages:
             if m.get("role") == "user":
                 last_user = str(m.get("content", ""))
-                break
-        summary = (f"Sou {self.agent_name} (mock de teste). Recebi: “{last_user}”. "
-                   "No modo normal, quem responde é o OpenCode.")
-        return {"tool_calls": [{"name": "submit_result", "args": {"status": "done", "summary": summary}}]}
+            elif m.get("role") == "tool_observation":
+                observations.append(m.get("content", ""))
+
+        task = self._extract_write_task(last_user)
+        if not task:
+            return {"tool_calls": [{"name": "submit_result", "args": {
+                "status": "blocked",
+                "summary": (f"Sou {self.agent_name} (mock determinístico): não consegue executar esta tarefa de forma verificável. "
+                            "Use o formato: WRITE_FILE path=<arquivo> content=<conteúdo> "
+                            "ou uma tarefa de escrita explícita; para tarefas reais use --brain opencode.")
+            }}]}
+
+        path, content = task
+        if not observations:
+            # Passo 1: listagem (leitura A) para ancorar no workspace real
+            return {"tool_calls": [{"name": "list_files", "args": {"path": "."}}]}
+
+        # Verifica última observação
+        last_obs = observations[-1]
+        try:
+            obs = json.loads(last_obs) if isinstance(last_obs, str) else last_obs
+        except Exception:
+            obs = {}
+
+        # Se a última observação foi list_files ok, faz a escrita real
+        # (detecta por shape: tem entries)
+        if isinstance(obs, dict) and obs.get("ok") and isinstance(obs.get("data"), dict) and "entries" in obs["data"]:
+            return {"tool_calls": [{"name": "write_file", "args": {"path": path, "content": content}}]}
+
+        # Se a escrita foi ok, confirma com read_file antes de submit
+        if isinstance(obs, dict) and obs.get("ok") and isinstance(obs.get("data"), dict) and obs["data"].get("path") == path and "bytes_written" in obs["data"]:
+            return {"tool_calls": [{"name": "read_file", "args": {"path": path}}]}
+
+        # Se leitura confirmou conteúdo, submit verificável
+        if isinstance(obs, dict) and obs.get("ok") and isinstance(obs.get("data"), dict) and obs["data"].get("path") == path and "content" in obs["data"]:
+            read_content = obs["data"].get("content", "")
+            # content vem com numeração "1: ..." — verifica presença
+            ok_match = content.strip() in read_content
+            if ok_match:
+                return {"tool_calls": [{"name": "submit_result", "args": {
+                    "status": "done",
+                    "summary": f"Arquivo '{path}' criado/atualizado com conteúdo verificado por leitura."
+                }}]}
+            return {"tool_calls": [{"name": "submit_result", "args": {
+                "status": "partial",
+                "summary": f"Arquivo '{path}' escrito mas conteúdo lido não confere com o esperado."
+            }}]}
+
+        # Se houve negação/erro de policy/aprovação, reporta bloqueio (não loopa)
+        if isinstance(obs, dict) and not obs.get("ok"):
+            code = obs.get("error_code", "error")
+            if code in ("approval_denied", "approval_required", "policy_denied", "approval_invalidated"):
+                return {"tool_calls": [{"name": "submit_result", "args": {
+                    "status": "blocked",
+                    "summary": f"Bloqueado: {code}. {obs.get('message','')}"
+                }}]}
+            # erro recuperável: tenta reportar blocked com detalhe
+            return {"tool_calls": [{"name": "submit_result", "args": {
+                "status": "blocked",
+                "summary": f"Mock interrompido por erro de ferramenta: {code}. {obs.get('message','')}"
+            }}]}
+
+        # fallback seguro
+        return {"tool_calls": [{"name": "submit_result", "args": {
+            "status": "blocked",
+            "summary": "Mock determinístico: estado não reconhecido; encerrando sem fingir sucesso."
+        }}]}

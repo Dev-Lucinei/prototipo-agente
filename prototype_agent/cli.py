@@ -70,12 +70,6 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(report, ensure_ascii=False, indent=2))
     elif args.command == "tool-task":
-        # mock não deve fingir conclusão sem efeito verificável
-        if args.brain == "mock":
-            # O MockBrain só executa tarefas de escrita determinísticas (WRITE_FILE ...).
-            # Para qualquer outra tarefa, ele próprio retorna blocked declarado.
-            # Modo approve_writes/full_access: o mock dirige o loop de verdade.
-            pass
         result = daemon.run_tool_task(
             args.message,
             mode=args.tool_mode,
