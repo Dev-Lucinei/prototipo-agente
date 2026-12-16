@@ -278,6 +278,8 @@ class OpenCodeBrain:
             '{"tool_calls":[{"name":"NOME","args":{...}}]}',
             "Não use texto livre. Não use o formato {\"tool\":...}.",
             "Se houver observação de erro, corrija a chamada.",
+            "Caminhos são relativos à RAIZ DO WORKSPACE. Use \".\" como cwd raiz. Não prefixe com \"workspace\".",
+            "Trabalhe de forma autônoma: explore, rode testes, corrija, repita até passar; depois submit_result com evidência honesta.",
         ]
         if tools_schema:
             lines.append("")

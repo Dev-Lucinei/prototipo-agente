@@ -1752,11 +1752,30 @@ def _run_exec(argv: list[str], cwd: Path, ctx: ToolContext, *, shell: bool = Fal
                 pass
 
 
+def _normalize_cwd(raw: str) -> str:
+    """Normaliza cwd relativo à raiz do workspace.
+
+    Modelos às vezes passam "workspace" ou "workspace/..." achando que o
+    workspace é um subdiretório; como a raiz já É o workspace, normalizamos
+    para "." / subcaminho equivalente. Não altera caminhos absolutos nem
+    outros nomes.
+    """
+    if raw in ("", "."):
+        return "."
+    s = raw.replace("\\", "/")
+    if s == "workspace":
+        return "."
+    if s.startswith("workspace/"):
+        rest = s[len("workspace/"):]
+        return rest if rest else "."
+    return raw
+
+
 def _tool_run_command(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
     argv = args.get("argv")
     if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
         return err("invalid_args", "argv deve ser lista de strings não vazia")
-    cwd_raw = args.get("cwd", ".")
+    cwd_raw = _normalize_cwd(str(args.get("cwd", ".")))
     cwd = resolve_workspace_path(cwd_raw, ctx, for_write=False)
     return _run_exec(argv, cwd, ctx, shell=False)
 
@@ -1765,7 +1784,7 @@ def _tool_run_shell(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
     command = args.get("command")
     if not isinstance(command, str) or not command.strip():
         return err("invalid_args", "command deve ser string não vazia")
-    cwd_raw = args.get("cwd", ".")
+    cwd_raw = _normalize_cwd(str(args.get("cwd", ".")))
     cwd = resolve_workspace_path(cwd_raw, ctx, for_write=False)
     # run_shell exists but is class C + always requires approval at policy layer.
     # We still execute when called (policy enforces gating).
