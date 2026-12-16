@@ -121,7 +121,7 @@ class OpenCodeBrain:
                  model: str | None = None, agent: str | None = None,
                  attach_url: str | None = None, standalone: bool = False,
                  auto_permissions: bool = False, timeout: int = 300,
-                 models: list[str] | None = None) -> None:
+                 models: list[str] | None = None, event_log=None) -> None:
         self.home_root = Path(home_root)
         self.binary = resolve_opencode_binary(binary)
         self.model = model or os.environ.get("OPENCODE_MODEL") or None
@@ -135,6 +135,7 @@ class OpenCodeBrain:
         self.standalone = standalone or os.environ.get("OPENCODE_STANDALONE") == "1"
         self.auto_permissions = auto_permissions or os.environ.get("OPENCODE_AUTO") == "1"
         self.timeout = timeout
+        self.event_log = event_log
 
     @property
     def log_path(self) -> Path:
@@ -159,6 +160,17 @@ class OpenCodeBrain:
                 handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
         except OSError:
             pass  # auditoria nunca derruba a conversa
+        if self.event_log is not None:
+            try:
+                self.event_log.append("brain_attempt", {
+                    "session_id": session_key,
+                    "model": model,
+                    "outcome": outcome,
+                    "duration_ms": entry["duration_ms"],
+                    **({"error": entry["error"]} if "error" in entry else {}),
+                })
+            except Exception:
+                pass
 
     def audit_summary(self) -> dict:
         """Contagem de tentativas por desfecho e por modelo."""

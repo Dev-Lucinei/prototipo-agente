@@ -13,6 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from .core import AgentHome, MemoryStore, Session, cleanup_sessions, utcnow
+from .events import EventLog
 from .executor import CommandDenied, Executor
 from .model import BrainUnavailable, MockBrain, OpenCodeBrain
 from .policy import PolicyGate, evaluate_action
@@ -41,6 +42,9 @@ class AgentDaemon:
         self.brain = brain or OpenCodeBrain(self.home.root)
         self.executor = Executor(self.home.root / "workspace", enabled=allow_shell)
         self.policy = PolicyGate()
+        self.event_log = EventLog(self.home.root / "state" / "events.jsonl")
+        if hasattr(self.brain, "event_log") and self.brain.event_log is None:
+            self.brain.event_log = self.event_log
         self._sessions: dict[str, Session] = {}
         self._stop = threading.Event()
         self._heartbeat_thread: threading.Thread | None = None
@@ -73,6 +77,10 @@ class AgentDaemon:
                 fh.write(json.dumps(record, ensure_ascii=False) + "\n")
         except OSError:
             pass  # auditoria nunca derruba a conversa
+        try:
+            self.event_log.append("policy_decision", dict(record))
+        except Exception:
+            pass
 
     def pending_approvals(self) -> list[dict]:
         return [dict(v) for v in self._pending_approvals.values() if not v.get("approved")]
@@ -192,7 +200,7 @@ class AgentDaemon:
         """Limpa sessões antigas, protegendo as sessões carregadas em memória."""
         active = set(active_session_ids or set())
         active.update(self._sessions.keys())
-        return cleanup_sessions(
+        report = cleanup_sessions(
             self.home,
             max_age_days=max_age_days,
             max_count=max_count,
@@ -200,6 +208,16 @@ class AgentDaemon:
             now=now,
             apply=apply,
         )
+        try:
+            self.event_log.append("cleanup", {
+                "dry_run": report.get("dry_run"),
+                "removed_count": len(report.get("removed", [])),
+                "protected_count": len(report.get("protected", [])),
+                "total": report.get("total"),
+            })
+        except Exception:
+            pass
+        return report
 
     def _due_schedules(self) -> list[str]:
         """Agendamentos simples em config/schedules.json: [{time: HH:MM, message}]."""
