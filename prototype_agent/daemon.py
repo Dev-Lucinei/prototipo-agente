@@ -15,6 +15,7 @@ from pathlib import Path
 from .core import AgentHome, MemoryStore, Session, cleanup_sessions, utcnow
 from .executor import CommandDenied, Executor
 from .model import BrainUnavailable, MockBrain, OpenCodeBrain
+from .policy import PolicyGate, evaluate_action
 
 UI = """<!doctype html><html lang="pt-BR"><meta charset="utf-8">
 <title>Protótipo de agente</title>
@@ -39,9 +40,12 @@ class AgentDaemon:
         self.memory = MemoryStore(self.home)
         self.brain = brain or OpenCodeBrain(self.home.root)
         self.executor = Executor(self.home.root / "workspace", enabled=allow_shell)
+        self.policy = PolicyGate()
         self._sessions: dict[str, Session] = {}
         self._stop = threading.Event()
         self._heartbeat_thread: threading.Thread | None = None
+        self._pending_approvals: dict[str, dict] = {}
+        self._approved_ids: set[str] = set()
 
     def session(self, session_id: str = "default") -> Session:
         if session_id not in self._sessions:
@@ -58,20 +62,102 @@ class AgentDaemon:
             "time": utcnow(),
         }
 
-    def chat(self, message: str, session_id: str = "default") -> str:
+    def _policy_log_path(self) -> Path:
+        return self.home.root / "state" / "policy-decisions.jsonl"
+
+    def _log_policy_decision(self, record: dict) -> None:
+        record = {"ts": utcnow(), **record}
+        try:
+            self._policy_log_path().parent.mkdir(parents=True, exist_ok=True)
+            with self._policy_log_path().open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        except OSError:
+            pass  # auditoria nunca derruba a conversa
+
+    def pending_approvals(self) -> list[dict]:
+        return [dict(v) for v in self._pending_approvals.values() if not v.get("approved")]
+
+    def approve(self, approval_id: str) -> dict:
+        item = self._pending_approvals.get(approval_id)
+        if not item:
+            return {"approved": False, "approval_id": approval_id, "reason": "not_found"}
+        item["approved"] = True
+        item["approved_at"] = utcnow()
+        self._approved_ids.add(approval_id)
+        self._log_policy_decision({
+            "action": item.get("action"),
+            "action_class": item.get("action_class"),
+            "decision": "approved",
+            "approval_id": approval_id,
+            "reason": "aprovação explícita registrada",
+        })
+        return {"approved": True, "approval_id": approval_id}
+
+    def _classify_message(self, message: str, approved: bool = False):
+        if message.startswith("/lembrar "):
+            return evaluate_action("lembrar", detail="memory_write", approved=approved)
+        if message.startswith("/memoria "):
+            return evaluate_action("memoria", detail="memory_search", approved=approved)
+        if message.startswith("/shell "):
+            cmd = message.removeprefix("/shell ").strip()
+            return evaluate_action("shell", command=cmd, approved=approved)
+        if message == "/status":
+            return evaluate_action("status", approved=approved)
+        return evaluate_action("chat", approved=approved)
+
+    def chat(self, message: str, session_id: str = "default", approved_id: str | None = None) -> str:
         message = message.strip()
         if not message:
             return "Mensagem vazia."
         session = self.session(session_id)
         session.append("user", message)
         try:
-            reply = self._dispatch(message, session)
+            reply = self._dispatch(message, session, approved_id=approved_id)
         except (BrainUnavailable, CommandDenied) as exc:
             reply = f"Não consegui concluir: {exc}"
         session.append("assistant", reply)
         return reply
 
-    def _dispatch(self, message: str, session: Session) -> str:
+    def _dispatch(self, message: str, session: Session, approved_id: str | None = None) -> str:
+        approved = bool(approved_id and approved_id in self._approved_ids)
+        decision = self._classify_message(message, approved=approved)
+
+        if decision.requires_approval and not decision.allowed:
+            import uuid as _uuid
+            approval_id = "apr-" + _uuid.uuid4().hex[:10]
+            pending = {
+                "approval_id": approval_id,
+                "action": decision.action,
+                "action_class": decision.action_class.value,
+                "command": decision.command,
+                "reason": decision.reason,
+                "session_id": session.session_id,
+                "created_at": utcnow(),
+                "approved": False,
+            }
+            self._pending_approvals[approval_id] = pending
+            self._log_policy_decision({
+                **decision.to_record(),
+                "decision": "blocked",
+                "approval_id": approval_id,
+                "session_id": session.session_id,
+            })
+            return (
+                f"Ação bloqueada pela política (classe {decision.action_class.value}). "
+                f"Motivo: {decision.reason}. "
+                f"Requer aprovação explícita. approval_id={approval_id}"
+            )
+
+        # Decisão permitida (A/B, ou C com aprovação explícita)
+        log_record = {
+            **decision.to_record(),
+            "decision": "allowed_by_approval" if (approved and decision.action_class.value == "C") else "allowed",
+            "session_id": session.session_id,
+        }
+        if approved_id:
+            log_record["approval_id"] = approved_id
+        self._log_policy_decision(log_record)
+
         if message.startswith("/lembrar "):
             note = message.removeprefix("/lembrar ").strip()
             path = self.memory.add_note(note)

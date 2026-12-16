@@ -118,11 +118,14 @@ Os testes usam um cérebro mock; o modo normal é sempre OpenCode
 - Contrato de resumo de subagente (subset R1-R11 checkável): validação
   estruturada de campos/evidência/status, com regra `done != accepted`; base
   para delegação real (ver `FASE-7.md`).
+- Policy gate de autonomia A/B/C com enforcement no daemon (A/B automáticas, C
+  exige aprovação explícita), decisões auditadas em
+  `state/policy-decisions.jsonl` sem conteúdo sensível (ver `FASE-8.md`).
 - Chat web e API HTTP locais (`GET /api/status`, `POST /api/chat`).
 
 ## Próximos passos sugeridos
 
 1. Canal WhatsApp ligado à mesma sessão e memória.
-2. Policy gate de autonomia A/B/C e delegação real a subagentes OpenCode (com contrato/gate/eventos).
+2. Event log unificado e delegação real a subagentes OpenCode (com contrato/gate/eventos).
 3. Conectores (e-mail, calendário, navegador) com aprovação por ação.
 4. Empacotar a célula (container) separando imagem do runtime e volume da casa.
