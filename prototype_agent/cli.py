@@ -18,6 +18,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="opencode é o cérebro normal; mock é só para testes")
     parser.add_argument("--allow-shell", action="store_true",
                         help="habilita /shell com lista de comandos permitidos")
+    parser.add_argument("--tool-mode",
+                        choices=["read_only", "approve_writes", "approve_exec", "full_access"],
+                        default="approve_writes",
+                        help="modo de permissão das ferramentas (padrão: approve_writes)")
     sub = parser.add_subparsers(dest="command", required=True)
     serve_parser = sub.add_parser("serve", help="sobe chat web + API local")
     serve_parser.add_argument("--host", default="127.0.0.1")
@@ -25,6 +29,10 @@ def main(argv: list[str] | None = None) -> int:
     chat_parser = sub.add_parser("chat", help="envia uma mensagem e imprime a resposta")
     chat_parser.add_argument("message")
     chat_parser.add_argument("--session", default="default")
+    task_parser = sub.add_parser("tool-task", help="executa tarefa pelo tool loop")
+    task_parser.add_argument("message")
+    task_parser.add_argument("--max-iterations", type=int, default=8)
+    task_parser.add_argument("--tool-timeout", type=int, default=30)
     sub.add_parser("status", help="mostra estado do agente")
     sub.add_parser("doctor", help="diagnostica o cérebro OpenCode")
     cleanup = sub.add_parser("cleanup", help="planeja/limpa sessões antigas (dry-run por padrão)")
@@ -40,7 +48,7 @@ def main(argv: list[str] | None = None) -> int:
 
     home = Path(args.home)
     brain = MockBrain() if args.brain == "mock" else OpenCodeBrain(home)
-    daemon = AgentDaemon(home, brain=brain, allow_shell=args.allow_shell)
+    daemon = AgentDaemon(home, brain=brain, allow_shell=args.allow_shell, tool_mode=args.tool_mode)
 
     if args.command == "serve":
         serve(daemon, host=args.host, port=args.port)
@@ -58,6 +66,14 @@ def main(argv: list[str] | None = None) -> int:
             apply=args.apply,
         )
         print(json.dumps(report, ensure_ascii=False, indent=2))
+    elif args.command == "tool-task":
+        result = daemon.run_tool_task(
+            args.message,
+            mode=args.tool_mode,
+            max_iterations=args.max_iterations,
+            tool_timeout_seconds=args.tool_timeout,
+        )
+        print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 
 

@@ -135,3 +135,98 @@ Os testes usam um cérebro mock; o modo normal é sempre OpenCode
 2. Conectores (e-mail, calendário, navegador) com aprovação por ação.
 3. Empacotar a célula (container) separando imagem do runtime e volume da casa.
 4. Integrar delegação ao fluxo de chat/CLI com seleção automática de subagente.
+
+
+## Camada de ferramentas (tool calling)
+
+Módulos: `prototype_agent/tools.py` (registro/schemas/validação/handlers),
+`prototype_agent/tool_loop.py` (loop agnóstico de provedor) e integração em
+`daemon.py`/`policy.py`/`cli.py`.
+
+### Ferramentas
+
+| Ferramenta | Classe | Descrição |
+|---|---:|---|
+| `list_files` | A | Lista arquivos/dirs (respeita .gitignore, ignora binários, não segue symlink para fora) |
+| `read_file` | A | Lê arquivo com linhas numeradas e paginação |
+| `search_text` | A | Busca texto (ripgrep se houver, fallback Python) |
+| `find_files` | A | Busca arquivos por glob |
+| `git_status` | A | `git status --short --branch` (sem hooks) |
+| `git_diff` | A | `git diff` (sem hooks, sem diff externo/textconv) |
+| `update_plan` | A | Atualiza plano estruturado |
+| `submit_result` | A | Encerra tarefa (done/blocked/partial), uma única vez |
+| `write_file` | B | Escrita atômica (cria/overwrite) |
+| `edit_file` | B | Substituição de ocorrência única exata (atômica) |
+| `apply_patch` | B | Unified diff validado antes, atômico com rollback |
+| `run_command` | B | Execução sem shell (argv), cwd validado, env sanitizado, saída limitada, timeout com kill do process group |
+| `delete_file` | C | Remove arquivo (aprovação explícita) |
+| `move_file` | C | Move/renomeia arquivo (aprovação explícita) |
+| `run_shell` | C | Execução via shell (sempre aprovação explícita) |
+
+Retorno padronizado: sucesso `{"ok": true, "data": {...}}`; erro
+`{"ok": false, "error_code": "...", "message": "...", "details": {...}}`.
+
+### Matriz de permissão (A/B/C x modo)
+
+Modos (`--tool-mode`, padrão `approve_writes`):
+
+| Modo | A | B escrita | B execução (`run_command`) | C / sensível |
+|---|---|---|---|---|
+| `read_only` | auto | bloqueado | bloqueado | bloqueado |
+| `approve_writes` (padrão) | auto | aprovação | aprovação | aprovação |
+| `approve_exec` | auto | auto | aprovação | aprovação |
+| `full_access` | auto | auto | auto | aprovação |
+
+Regras: nenhum modo burla confinamento de workspace, bloqueio de `.git/` ou
+caminhos sensíveis. Acesso a sensíveis (`.env*` exceto `.env.example/.sample/.template`,
+chaves privadas, credenciais, `.ssh/`, `.aws/` etc.) exige aprovação explícita
+(classe C) em qualquer modo. Configuração/modo inválido falha seguro (nega).
+
+Aprovação mostra ação exata (caminho, diff/args/cwd/resumo) e usa fingerprint
+(hash) do alvo: se o arquivo mudar entre aprovação e execução, a aprovação é
+invalidada.
+
+### Segurança e limites
+
+- Workspace root configurável (`ToolContext.workspace_root`); caminhos resolvidos
+  e confinados (bloqueia absoluto, `..`, fuga por symlink; valida pai real para
+  novos arquivos).
+- Escrita em `.git/` bloqueada. Sensíveis bloqueados (exceção explícita:
+  `.env.example`, `.env.sample`, `.env.template`).
+- Listagem/busca respeitam `.gitignore`, ignoram binários e não seguem symlink
+  para fora do workspace.
+- Limites configuráveis: linhas/bytes de leitura, entradas de listagem, matches,
+  bytes de saída e timeout de comando (truncamento explícito).
+- `run_command`/`run_shell`: sem shell (argv) no primeiro; `stdin` fechado; env
+  sensível sanitizado; saída limitada durante execução; mata grupo de processos
+  em timeout/cancelamento.
+- **Sem sandbox do SO**: comando aprovado pode acessar rede/caminhos externos.
+  O confinamento é lógico (workspace/política), não um sandbox de kernel.
+
+### Tool loop
+
+- Tipos internos agnósticos de provedor (`ToolCallRequest`/observações/resultado).
+- Tool calling nativo quando o cérebro retorna `tool_calls` estruturadas;
+  fallback somente para envelope JSON estrito (`tool_call`/`tool_calls`).
+  Nunca infere chamada de texto livre.
+- Chamada malformada/desconhecida/erro vira observação estruturada para o modelo.
+- Leituras classe A podem rodar em paralelo; escritas/execuções são sequenciais.
+- Limite de iterações (padrão 8): ao atingir, resultado `incomplete` (nunca `success`).
+- Timeout por ferramenta e cancelamento suportados.
+- `submit_result` encerra o loop e só pode ser aceito uma vez.
+
+### Auditoria
+
+Eventos em `home/state/events.jsonl` (`tool_call`, `tool_task`) com ferramenta,
+duração, classe, ok/erro, aprovação e args mascarados/resumidos (hash/tamanho).
+Nunca registra conteúdo de arquivo, patch, segredo ou saída completa.
+
+### CLI
+
+```bash
+# tarefa por tool loop (modo padrão approve_writes)
+python3 run.py --brain mock --tool-mode read_only tool-task "liste arquivos"
+
+# modos: read_only | approve_writes | approve_exec | full_access
+python3 run.py --tool-mode approve_exec tool-task "rode testes"
+```

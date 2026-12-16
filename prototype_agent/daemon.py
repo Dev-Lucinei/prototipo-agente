@@ -17,7 +17,9 @@ from .delegation import OpenCodeDelegationClient
 from .events import EventLog
 from .executor import CommandDenied, Executor
 from .model import BrainUnavailable, MockBrain, OpenCodeBrain
-from .policy import PolicyGate, evaluate_action
+from .policy import PolicyGate, evaluate_action, DEFAULT_TOOL_MODE, ToolMode
+from .tool_loop import ToolLoop, ToolLoopConfig
+from .tools import ToolContext, build_default_registry
 
 UI = """<!doctype html><html lang="pt-BR"><meta charset="utf-8">
 <title>Protótipo de agente</title>
@@ -37,7 +39,8 @@ const d=await r.json();log.textContent+='Agente: '+(d.reply||d.error)+'\\n';};
 
 
 class AgentDaemon:
-    def __init__(self, home_root: str | Path, brain=None, allow_shell: bool = False) -> None:
+    def __init__(self, home_root: str | Path, brain=None, allow_shell: bool = False,
+                 tool_mode: str | ToolMode = DEFAULT_TOOL_MODE) -> None:
         self.home = AgentHome(Path(home_root))
         self.memory = MemoryStore(self.home)
         self.brain = brain or OpenCodeBrain(self.home.root)
@@ -46,6 +49,8 @@ class AgentDaemon:
         self.event_log = EventLog(self.home.root / "state" / "events.jsonl")
         if hasattr(self.brain, "event_log") and self.brain.event_log is None:
             self.brain.event_log = self.event_log
+        self.tool_registry = build_default_registry()
+        self.tool_mode = tool_mode
         self._sessions: dict[str, Session] = {}
         self._stop = threading.Event()
         self._heartbeat_thread: threading.Thread | None = None
@@ -64,6 +69,8 @@ class AgentDaemon:
             "home": str(self.home.root),
             "sessions_loaded": sorted(self._sessions),
             "shell_enabled": self.executor.enabled,
+            "tool_mode": self.tool_mode.value if hasattr(self.tool_mode, 'value') else str(self.tool_mode),
+            "tools": [s.name for s in self.tool_registry.list_specs()],
             "time": utcnow(),
         }
 
@@ -260,6 +267,39 @@ class AgentDaemon:
             "errors": result.errors,
             "error": result.error,
             "text": result.text,
+        }
+
+    def run_tool_task(self, task: str, *, mode: str | ToolMode | None = None,
+                       approver=None, max_iterations: int = 8,
+                       tool_timeout_seconds: int = 30,
+                       cancel_event: threading.Event | None = None) -> dict:
+        """Executa uma tarefa pelo tool loop (ferramentas + política)."""
+        mode = mode or self.tool_mode
+        ctx = ToolContext(workspace_root=self.home.root / "workspace")
+        config = ToolLoopConfig(
+            mode=mode,
+            max_iterations=max_iterations,
+            tool_timeout_seconds=tool_timeout_seconds,
+            approver=approver,
+            event_log=self.event_log,
+            cancel_event=cancel_event,
+        )
+        loop = ToolLoop(registry=self.tool_registry, brain=self.brain, ctx=ctx, config=config)
+        result = loop.run(task)
+        # evento de resumo (sem conteúdo sensível)
+        try:
+            self.event_log.append("tool_task", {
+                "status": result.status,
+                "iterations": result.iterations,
+                "submitted": result.submitted,
+            })
+        except Exception:
+            pass
+        return {
+            "status": result.status,
+            "summary": result.summary,
+            "iterations": result.iterations,
+            "submitted": result.submitted,
         }
 
     def cleanup_sessions(self, *, max_age_days=None, max_count=None,

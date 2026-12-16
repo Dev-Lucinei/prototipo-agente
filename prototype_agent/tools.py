@@ -73,6 +73,7 @@ class ToolContext:
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES
     command_timeout_seconds: int = DEFAULT_COMMAND_TIMEOUT_SECONDS
     allow_sensitive: bool = False  # only when explicitly approved by policy layer
+    cancel_event: Any = None  # threading.Event opcional
 
     def __post_init__(self) -> None:
         self.workspace_root = Path(self.workspace_root).expanduser().resolve()
@@ -1457,8 +1458,8 @@ def _sanitize_env(extra_allow: set[str] | None = None) -> dict[str, str]:
     return env
 
 
-def _read_limited_output(proc: subprocess.Popen, max_bytes: int, timeout: int) -> tuple[str, str, bool, bool]:
-    """Read stdout/stderr with byte cap during execution. Returns (out, err, truncated, timed_out)."""
+def _read_limited_output(proc: subprocess.Popen, max_bytes: int, timeout: int, cancel_event=None) -> tuple[str, str, bool, bool, bool]:
+    """Read stdout/stderr with byte cap during execution. Returns (out, err, truncated, timed_out, cancelled)."""
     import selectors
     sel = selectors.DefaultSelector()
     assert proc.stdout is not None
@@ -1474,7 +1475,11 @@ def _read_limited_output(proc: subprocess.Popen, max_bytes: int, timeout: int) -
     truncated = False
     deadline = time.monotonic() + timeout
     timed_out = False
+    cancelled = False
     while sel.get_map():
+        if cancel_event is not None and getattr(cancel_event, 'is_set', lambda: False)():
+            cancelled = True
+            break
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             timed_out = True
@@ -1560,6 +1565,7 @@ def _read_limited_output(proc: subprocess.Popen, max_bytes: int, timeout: int) -
         b"".join(err_parts).decode("utf-8", errors="replace"),
         truncated,
         timed_out,
+        cancelled,
     )
 
 
@@ -1637,7 +1643,20 @@ def _run_exec(argv: list[str], cwd: Path, ctx: ToolContext, *, shell: bool = Fal
         return err("exec_error", f"falha ao executar: {e}", {"argv": argv})
 
     try:
-        out, err_out, truncated, timed_out = _read_limited_output(proc, ctx.max_output_bytes, timeout)
+        out, err_out, truncated, timed_out, cancelled = _read_limited_output(proc, ctx.max_output_bytes, timeout, cancel_event=getattr(ctx, 'cancel_event', None))
+        if cancelled:
+            _kill_process_group(proc)
+            try:
+                proc.wait(timeout=1)
+            except Exception:
+                pass
+            return err("cancelled", "comando cancelado", {
+                "argv": argv if not shell else None,
+                "command": command_str if shell else None,
+                "stdout": out,
+                "stderr": err_out,
+                "truncated": truncated,
+            })
         if timed_out:
             _kill_process_group(proc)
             try:
