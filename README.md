@@ -115,11 +115,14 @@ Os testes usam um cérebro mock; o modo normal é sempre OpenCode
 - Retenção/limpeza de sessões antigas (`cleanup`): política configurável por
   idade e/ou quantidade, nunca apaga sessão ativa, dry-run por padrão e
   `--apply` para executar (ver `FASE-6.md`).
+- Contrato de resumo de subagente (subset R1-R11 checkável): validação
+  estruturada de campos/evidência/status, com regra `done != accepted`; base
+  para delegação real (ver `FASE-7.md`).
 - Chat web e API HTTP locais (`GET /api/status`, `POST /api/chat`).
 
 ## Próximos passos sugeridos
 
 1. Canal WhatsApp ligado à mesma sessão e memória.
-2. Subagentes de verdade, delegados pelo daemon ao OpenCode.
+2. Policy gate de autonomia A/B/C e delegação real a subagentes OpenCode (com contrato/gate/eventos).
 3. Conectores (e-mail, calendário, navegador) com aprovação por ação.
 4. Empacotar a célula (container) separando imagem do runtime e volume da casa.
