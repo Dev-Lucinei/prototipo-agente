@@ -122,9 +122,9 @@ class CleanupCoreTests(unittest.TestCase):
             make_session(home, "s1", now - timedelta(days=1))
             make_session(home, "s2", now - timedelta(days=40))
             make_session(home, "s3", now - timedelta(hours=1))
-            report = cleanup_sessions(home, max_age_days=30, max_count=2, now=now)
+            report = cleanup_sessions(home, max_age_days=30, max_count=1, now=now)
             self.assertIn("s2", report["candidates"])  # velha
-            # s1 é a 3ª por recência (s3 mais recente, s1 depois, s2 depois) -> excede count=2
+            # s1 é recente, mas excede count=1 (só s3 fica) -> candidata por quantidade
             self.assertIn("s1", report["candidates"])
             self.assertNotIn("s3", report["candidates"])
 

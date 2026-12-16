@@ -49,6 +49,10 @@ python3 run.py status
 # diagnóstico do cérebro OpenCode (instalação, modelos free, autenticação)
 python3 run.py doctor
 
+# retenção de sessões: dry-run por padrão, --apply remove de fato
+python3 run.py cleanup --max-age-days 30 --max-count 50
+python3 run.py cleanup --max-age-days 30 --max-count 50 --apply
+
 # uma mensagem pelo terminal (cérebro: OpenCode)
 python3 run.py chat "olá, quem é você?"
 
