@@ -1,0 +1,21 @@
+{
+  "tenants": {
+    "demo": {
+      "api_key_env": "TAMAKOSHI_DEMO_KEY",
+      "quotas": {
+        "tool_calls_per_day": 200,
+        "chat_requests_per_day": 100,
+        "tokens_total": 200000,
+        "duration_ms_per_day": 600000
+      },
+      "brain": {
+        "type": "opencode"
+      },
+      "byok": {
+        "provider": "opencode",
+        "model": "opencode/deepseek-v4.1-flash-free",
+        "credentials": {}
+      }
+    }
+  }
+}

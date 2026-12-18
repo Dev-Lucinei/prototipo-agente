@@ -1,0 +1,56 @@
+services:
+  # "estado": volume nomeado com a casa do agente (/data), separado do runtime.
+  # Serviço one-shot que cria a estrutura e copia o template sem sobrescrever.
+  init:
+    build: .
+    command: ["--home", "/data", "init", "--template", "/app/home"]
+    volumes:
+      - tamakoshi_state:/data
+    restart: "no"
+
+  # Processo de fundo (heartbeat/agendamentos) compartilhando o estado.
+  daemon:
+    build: .
+    command: ["--home", "/data", "background", "--interval", "60"]
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    volumes:
+      - tamakoshi_state:/data
+    restart: unless-stopped
+
+  # App: web/API local. Publica somente em loopback do host; use reverse proxy
+  # TLS (Caddy/nginx) ou túnel (ssh/cloudflared) para exposição externa.
+  app:
+    build: .
+    command:
+      - "--home"
+      - "/data"
+      - "serve"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8765"
+      - "--tenants-file"
+      - "/etc/tamakoshi/tenants.json"
+      - "--template-home"
+      - "/app/home"
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      daemon:
+        condition: service_started
+    environment:
+      TAMAKOSHI_ALLOW_NON_LOOPBACK: "1"
+      TAMAKOSHI_TENANTS_FILE: "/etc/tamakoshi/tenants.json"
+      OPENCODE_BIN: "${OPENCODE_BIN:-opencode}"
+      OPENCODE_MODELS: "${OPENCODE_MODELS:-}"
+    ports:
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - tamakoshi_state:/data
+      - ./deploy:/etc/tamakoshi:ro
+    restart: unless-stopped
+
+volumes:
+  tamakoshi_state:

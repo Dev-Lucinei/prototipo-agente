@@ -3,17 +3,20 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 
-from .daemon import AgentDaemon, serve
+from .daemon import AgentDaemon, background, serve
+from .core import init_home
 from .model import MockBrain, OpenCodeBrain, doctor
 
 DEFAULT_HOME = Path(__file__).resolve().parent.parent / "home"
 
 
 def main(argv: list[str] | None = None) -> int:
+    default_home = os.environ.get("TAMAKOSHI_HOME", str(DEFAULT_HOME))
     parser = argparse.ArgumentParser(description="Protótipo de agente pessoal (cérebro: OpenCode)")
-    parser.add_argument("--home", default=str(DEFAULT_HOME), help="casa do agente")
+    parser.add_argument("--home", default=default_home, help="casa do agente")
     parser.add_argument("--brain", choices=["opencode", "mock"], default="opencode",
                         help="opencode é o cérebro normal; mock é só para testes")
     parser.add_argument("--allow-shell", action="store_true",
@@ -24,9 +27,14 @@ def main(argv: list[str] | None = None) -> int:
                         default="approve-writes",
                         help="modo de permissão das ferramentas (padrão: approve-writes)")
     sub = parser.add_subparsers(dest="command", required=True)
+    init_parser = sub.add_parser("init", help="cria a casa do agente (e copia template opcional)")
+    init_parser.add_argument("--template", default=None,
+                             help="diretório de template (IDENTITY.md, AGENTS.md etc.)")
     serve_parser = sub.add_parser("serve", help="sobe chat web + API local")
     serve_parser.add_argument("--host", default="127.0.0.1")
     serve_parser.add_argument("--port", type=int, default=8765)
+    bg_parser = sub.add_parser("background", help="roda heartbeat periódico (container daemon)")
+    bg_parser.add_argument("--interval", type=int, default=60)
     chat_parser = sub.add_parser("chat", help="envia uma mensagem e imprime a resposta")
     chat_parser.add_argument("message")
     chat_parser.add_argument("--session", default="default")
@@ -50,11 +58,22 @@ def main(argv: list[str] | None = None) -> int:
     args.tool_mode = args.tool_mode.replace("-", "_")
 
     home = Path(args.home)
+    if args.command == "init":
+        print(json.dumps(init_home(home, template=args.template),
+                         ensure_ascii=False, indent=2))
+        return 0
+
     brain = MockBrain() if args.brain == "mock" else OpenCodeBrain(home)
+    if getattr(args, "template", None) is None and args.command in {"serve", "background"}:
+        env_template = os.environ.get("TAMAKOSHI_TEMPLATE_HOME")
+        if env_template:
+            init_home(home, template=env_template)
     daemon = AgentDaemon(home, brain=brain, allow_shell=args.allow_shell, tool_mode=args.tool_mode)
 
     if args.command == "serve":
         serve(daemon, host=args.host, port=args.port)
+    elif args.command == "background":
+        background(daemon, interval=args.interval)
     elif args.command == "chat":
         print(daemon.chat(args.message, session_id=args.session))
     elif args.command == "status":

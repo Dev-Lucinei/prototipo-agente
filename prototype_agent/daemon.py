@@ -648,7 +648,10 @@ def make_server(daemon: AgentDaemon, host: str = "127.0.0.1",
             self.wfile.write(body)
 
         def do_GET(self) -> None:
-            if self.path == "/api/status":
+            if self.path == "/api/health":
+                body = json.dumps({"ok": True, "service": "tamakoshi"}).encode()
+                self._send(200, body, "application/json; charset=utf-8")
+            elif self.path == "/api/status":
                 body = json.dumps(daemon.status(), ensure_ascii=False).encode()
                 self._send(200, body, "application/json; charset=utf-8")
             elif self.path == "/api/tools":
@@ -732,3 +735,18 @@ def serve(daemon: AgentDaemon, host: str = "127.0.0.1", port: int = 8765) -> Non
     finally:
         daemon.stop()
         server.server_close()
+
+
+def background(daemon: AgentDaemon, interval: int = 60) -> None:
+    """Processo de fundo: heartbeat periódico (usado no container daemon)."""
+    import time
+    interval = max(1, int(interval))
+    print(f"Heartbeat em segundo plano a cada {interval}s (casa: {daemon.home.root})")
+    try:
+        while True:
+            daemon.heartbeat_once()
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        daemon.stop()
