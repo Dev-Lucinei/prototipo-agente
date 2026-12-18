@@ -106,6 +106,22 @@ tamakoshi status
 tamakoshi doctor
 tamakoshi --brain mock tool-task "WRITE_FILE path=ok.txt content=oi"
 tamakoshi serve --host 127.0.0.1 --port 8765
+tamakoshi serve --tenants-file deploy/tenants.json --template-home home
 tamakoshi background --interval 60
 tamakoshi hash-key            # lê chave do stdin e imprime sha256 (para tenants)
+tamakoshi tenants --tenants-file deploy/tenants.json  # metadados sem segredos
 ```
+
+## Demo real e Docker (honestidade)
+
+A demo real multi-tenant/cotas/auditoria roda sem rede externa:
+
+```bash
+python3 scripts/demo_multi_tenant.py
+```
+
+Ela sobe o servidor real em loopback efêmero com casas temporárias e imprime
+as respostas HTTP (401 sem chave, isolamento de workspace/aprovação, 429 de
+cota, uso e auditoria `valid:true`). Evidência de instalação limpa e a
+ressalva de que **Docker não foi executado neste ambiente** (só YAML/parser e
+fluxo local equivalente) estão em `docs/INSTALACAO.md`.

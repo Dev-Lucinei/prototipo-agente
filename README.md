@@ -1,5 +1,14 @@
 # Protótipo de agente pessoal — cérebro OpenCode
 
+> **Produto (multi-tenant, cotas, BYOK e auditoria):** visão de produto em
+> `PRODUTO.md`; instalação em `docs/INSTALACAO.md`; segurança e ataques em
+> `docs/SEGURANCA.md`; API em `docs/API.md`; custos estimados/BYOK em
+> `docs/CUSTOS.md`; benchmark em `docs/BENCHMARK.md`.
+>
+> Instalação local em um comando (Python 3.11+, stdlib):
+> `bash scripts/install.sh --dir "$HOME/tamakoshi"`.
+> Demo real multi-tenant/cotas/auditoria: `python3 scripts/demo_multi_tenant.py`.
+
 Protótipo inicial construído a partir da investigação da arquitetura de um
 agente pessoal hatch/Muse (Tamakoshi). A divisão é a mesma encontrada lá:
 
@@ -120,7 +129,9 @@ OPENCODE_BIN=~/.opencode/bin/opencode python3 run.py serve
 ## Testes e benchmark
 
 ```bash
-python3 -m unittest discover -s tests -v      # suíte completa (189 testes)
+python3 -m unittest discover -s tests -v      # suíte completa (243 testes)
+python3 scripts/lint.py                      # lint stdlib (sem dependências)
+python3 scripts/demo_multi_tenant.py         # demo real: HTTP multi-tenant/cotas/auditoria
 python3 scripts/bench_autossuficiencia.py 2   # benchmark A-E real, 2 rodadas
 python3 scripts/bench_autossuficiencia.py 2 --resume  # retoma do checkpoint
 ```
@@ -168,8 +179,51 @@ só enquanto o HEAD for o mesmo — código mudou, a evidência antiga não vale
 
 1. Canal WhatsApp ligado à mesma sessão e memória.
 2. Conectores (e-mail, calendário, navegador) com aprovação por ação.
-3. Empacotar a célula (container) separando imagem do runtime e volume da casa.
-4. Integrar delegação ao fluxo de chat/CLI com seleção automática de subagente.
+3. Publicar o repositório privado/push e ativar CI/proteção da `main`
+   (instruções em `docs/GIT-CI.md`; bloqueado por auth nesta máquina).
+4. Rodar o benchmark real de 2 rodadas quando houver cota do provedor
+   (`docs/BENCHMARK.md` registra o bloqueio `free-limit` de 2026-12-18).
+5. Integrar delegação ao fluxo de chat/CLI com seleção automática de subagente.
+
+## Multi-tenant, cotas, BYOK e auditoria (implementado)
+
+Operação por cliente (`docs/API.md`, `docs/SEGURANCA.md`, `docs/CUSTOS.md`):
+
+```bash
+cp deploy/tenants.example.json deploy/tenants.json   # edite sem segredo literal
+# chaves via api_key_env/api_key_sha256; byok.provider + byok.api_key_env
+TAMAKOSHI_HOME=/tmp/tamakoshi TAMAKOSHI_TENANTS_FILE=deploy/tenants.json \
+  python3 run.py serve --host 127.0.0.1 --port 8765
+# requests autenticados:
+#   Authorization: Bearer <chave>  ou  X-API-Key: <chave>
+#   GET /api/status /api/whoami /api/tools /api/usage /api/usage/report
+#   GET /api/audit/export /api/audit/verify
+#   POST /api/chat /api/tools/call /api/approvals/approve
+```
+
+- **Isolamento:** `<base>/tenants/<id>` com workspace/sessões/memória/estado
+  próprios; path traversal/symlink/cruzamento entre tenants bloqueados.
+- **Exposição:** loopback por padrão; bind externo exige opt-in explícito e
+  auth multi-tenant; recomendação reverse proxy TLS ou túnel.
+- **Uso:** `GET /api/usage` e `?format=csv` em `/api/usage/report`; tokens
+  reportados só quando o cérebro fornece (`tokens_measured`).
+- **Cotas:** `quotas` por tenant; bloqueio HTTP 429 `quota_exceeded` tipado,
+  mensagem clara, zero efeito colateral.
+- **Auditoria:** `state/events.jsonl` append-only com hash chain por tenant;
+  export JSONL/JSON e verificação; segredos/conteúdo sensível filtrados.
+- **BYOK:** `byok.api_key_env` resolve a chave só em memória e injeta apenas no
+  subprocesso do cérebro; erro/log redigem para `[REDACTED]`; custos em
+  `docs/CUSTOS.md` são estimativas sem preço de provedor embutido.
+- **Fases documentadas:** `FASE-11.md` … `FASE-16.md`; empacotamento/Docker/CI
+  em `docs/INSTALACAO.md` e `docs/GIT-CI.md`.
+
+### Endpoints novos (multi-tenant)
+
+- `GET /api/health` (público) — liveness sem dados de tenant.
+- `GET /api/whoami`, `/api/audit/export`, `/api/audit/verify`,
+  `/api/usage`, `/api/usage/report` (autenticados).
+- Erros tipados: `401 unauthorized`, `413 payload_too_large`,
+  `400 invalid_json`, `429 quota_exceeded`, `503 tenant_unavailable`.
 
 
 ## Camada de ferramentas (tool calling)
@@ -286,6 +340,8 @@ tool loop ou `POST /api/tools/call`.
 Eventos em `home/state/events.jsonl` (`tool_call`, `tool_task`) com ferramenta,
 duração, classe, ok/erro, aprovação e args mascarados/resumidos (hash/tamanho).
 Nunca registra conteúdo de arquivo, patch, segredo ou saída completa.
+Em multi-tenant cada tenant tem seu `state/events.jsonl` com hash chain
+auditável (`GET /api/audit/export`, `GET /api/audit/verify`).
 
 ### CLI
 

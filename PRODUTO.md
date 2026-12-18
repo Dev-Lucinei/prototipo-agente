@@ -101,7 +101,9 @@ prestação de contas.
 - Benchmark real (2 rodadas): `python3 scripts/bench_autossuficiencia.py 2`
   (retomada: `python3 scripts/bench_autossuficiencia.py 2 --resume`). Só rode
   com cota real disponível; se o provedor retornar `free-limit`, o script para
-  sem ciclos e registra o bloqueio (ver `docs/BENCHMARK.md`).
+  sem ciclos e registra o bloqueio (ver `docs/BENCHMARK.md`). Tentativa real em
+  2026-12-18 parou no cenário A com `Free usage limit reached`, sem rodar os
+  demais nem a rodada 2.
 
 ## Configuração por ambiente
 
@@ -136,3 +138,6 @@ compose/build Docker) e instruções exatas em `docs/GIT-CI.md`.
 - `docs/BENCHMARK.md` — comando exato, checkpoint e bloqueio de cota.
 - `FASE-11.md` … `FASE-16.md` — evidências TDD por entrega (tenancy,
   segurança, auditoria, uso, cotas, BYOK).
+- `docs/INSTALACAO.md` — instalação local em diretório limpo e Docker/CI.
+- `scripts/demo_multi_tenant.py` — demo real via HTTP (auth, isolamento,
+  aprovação, cotas 429, uso e auditoria com saída verdadeira).
