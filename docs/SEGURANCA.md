@@ -92,6 +92,30 @@ Arquivos: `tests/test_fase11_tenancy.py`, `tests/test_fase12_security.py`,
 | Remoção/truncamento do log auditado | API append-only, sem endpoint de delete; teste de prefixo preservado | `test_append_only_prefix_and_no_removal_api`, `test_export_is_append_only_per_tenant_and_verified` |
 | Tenant ID malicioso no config (`../evil`) | regex + confinamento em `tenants_dir` | `test_rejects_tenant_id_path_traversal` |
 
+## BYOK sem segredo em log/repo
+
+- `byok.api_key_env` referencia uma variável de ambiente; campo literal
+  `byok.api_key` no JSON é rejeitado na carga (falha fechada).
+- O valor é resolvido em memória no runtime do tenant e injetado apenas no
+  ambiente do subprocesso do cérebro. Não é gravado em arquivos da casa/tenant,
+  `status`, `describe_tenants`, logs de tentativa ou eventos de auditoria.
+- Mensagens de erro do provedor passam por redação (`[REDACTED]`) antes de
+  virar exceção, log ou evento; o processo do cérebro recebe a chave apenas
+  pela variável esperada do provedor.
+- Testes: `tests/test_fase16_byok.py` (`test_byok_secret_injected_only_into_subprocess_and_never_persisted`,
+  `test_provider_failure_redacts_secret_from_exception_and_logs`,
+  `test_rejects_literal_secret_unknown_provider_missing_env_and_bad_model`,
+  `test_missing_secret_at_runtime_fails_closed_without_leaking`).
+
+### Segredos em comando, memória ou BYOK
+
+- `/shell`/args/conteúdo são sanitizados na auditoria (hash/tamanho, nunca
+  conteúdo bruto); a varredura de arquivos confirma que chaves de API não são
+  persistidas. Testes: `test_audit_scrubs_secrets_keys_and_shell_commands`,
+  `test_api_key_never_appears_in_state_or_logs`.
+- Chave BYOK vem de `byok.api_key_env`, é injetada só no subprocesso e
+  redigida em erros/logs; testes em `tests/test_fase16_byok.py`.
+
 ## Auditoria por tenant (append-only, exportável)
 
 - Log: `<casa-do-tenant>/state/events.jsonl`, um JSON por linha, aberto sempre

@@ -33,7 +33,46 @@ Respostas de ferramenta seguem o contrato:
 - erro: `{"ok": false, "error_code": "...", "message": "...", "details": {...}}`
 
 Erros HTTP de transporte/auth: `401 unauthorized`, `400 invalid_json` /
-`invalid_content_length`, `413 payload_too_large`, `503 tenant_unavailable`.
+`invalid_content_length`, `413 payload_too_large`, `429 quota_exceeded`,
+`503 tenant_unavailable`.
+
+## Uso e cotas
+
+- `GET /api/usage` → relatório do tenant autenticado: `totals`
+  (`tool_calls`, `tool_errors`, `chat_requests`, `sessions`, `duration_ms`,
+  `tokens_input`, `tokens_output`, `tokens_total`), `today`, `by_tool`,
+  `tokens_measured`, `events`.
+- `GET /api/usage/report` → mesmo relatório (JSON); `?format=csv` baixa
+  `usage-<tenant>.csv`.
+- Cotas configuráveis por tenant no JSON (`quotas`):
+  `tool_calls_per_day`, `tool_calls_total`, `chat_requests_per_day`,
+  `tokens_total`, `duration_ms_per_day`.
+- Ao esgotar, `POST /api/chat` e `POST /api/tools/call` retornam HTTP **429**
+  com envelope tipado:
+
+```json
+{
+  "ok": false,
+  "error_code": "quota_exceeded",
+  "message": "Quota 'tool_calls_total' esgotada para o tenant 'alpha': usado 1 de 1 (janela: total). Nenhuma ação foi executada.",
+  "details": {"tenant": "alpha", "quota": "tool_calls_total", "limit": 1, "used": 1, "window": "total"}
+}
+```
+
+Cotas diárias incluem `details.reset_at` (próxima meia-noite UTC) e a
+mensagem informa a renovação. A checagem ocorre antes de executar a ferramenta,
+criar aprovação/sessão ou registrar uso; no tool loop interno a ação bloqueada
+interrompe o loop sem efeito colateral.
+
+## BYOK
+
+- `byok` por tenant: `{"provider": "openai", "api_key_env": "MINHA_CHAVE",
+  "model": "..."}`. `provider` ∈ `openai`, `anthropic`, `openrouter`,
+  `google`, `groq`, `deepseek`, `xai`, `mistral`, `azure`.
+- A chave é lida da variável de ambiente indicada em `api_key_env` e passada
+  só ao subprocesso do cérebro (ex.: `openai` → `OPENAI_API_KEY`). Segredo
+  literal em `byok.api_key` é rejeitado; erros/logs redigem o valor para
+  `[REDACTED]`. Detalhes e custos estimados em `docs/CUSTOS.md`.
 
 ## Exemplos
 
@@ -58,5 +97,4 @@ curl -s -H "Authorization: Bearer $KEY" http://127.0.0.1:8765/api/audit/export
 curl -s -H "Authorization: Bearer $KEY" http://127.0.0.1:8765/api/audit/verify
 ```
 
-(Endpoints de uso/cotas e BYOK são adicionados na Fase 3 — ver seção abaixo
-quando presente.)
+(Demais detalhes de autenticação, uso, cotas e BYOK nas seções acima.)

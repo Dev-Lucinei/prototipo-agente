@@ -15,7 +15,7 @@ import json
 import os
 import re
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
@@ -90,6 +90,67 @@ def _resolve_hashes(raw: dict[str, Any], environ: dict[str, str],
     return tuple(dict.fromkeys(hashes))
 
 
+@dataclass(frozen=True)
+class ByokConfig:
+    """Configuração BYOK segura: referência à variável de ambiente, nunca o segredo."""
+    provider: str
+    api_key_env: str
+    model: str | None = None
+
+
+BYOK_PROVIDER_ENV = {
+    "openai": "OPENAI_API_KEY",
+    "anthropic": "ANTHROPIC_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY",
+    "google": "GOOGLE_GENERATIVE_AI_API_KEY",
+    "groq": "GROQ_API_KEY",
+    "deepseek": "DEEPSEEK_API_KEY",
+    "xai": "XAI_API_KEY",
+    "mistral": "MISTRAL_API_KEY",
+    "azure": "AZURE_OPENAI_API_KEY",
+}
+BYOK_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$")
+
+
+def parse_byok_config(raw: Any, environ: dict[str, str],
+                      tenant_id: str) -> ByokConfig | None:
+    if not raw:
+        return None
+    if not isinstance(raw, dict):
+        raise TenantConfigError(f"tenant {tenant_id}: byok deve ser objeto")
+    if "api_key" in raw:
+        raise TenantConfigError(
+            f"tenant {tenant_id}: campo 'byok.api_key' em claro não é permitido; "
+            "use byok.api_key_env")
+    unknown = set(raw) - {"provider", "api_key_env", "model"}
+    if unknown:
+        raise TenantConfigError(
+            f"tenant {tenant_id}: byok campos desconhecidos: {sorted(unknown)}")
+    provider = raw.get("provider")
+    if not isinstance(provider, str):
+        raise TenantConfigError(f"tenant {tenant_id}: byok.provider é obrigatório")
+    provider = provider.strip().lower()
+    if provider not in BYOK_PROVIDER_ENV:
+        raise TenantConfigError(
+            f"tenant {tenant_id}: byok.provider não suportado: {provider!r} "
+            f"(suportados: {sorted(BYOK_PROVIDER_ENV)})")
+    api_key_env = raw.get("api_key_env")
+    if not isinstance(api_key_env, str) or not ENV_NAME_RE.match(api_key_env):
+        raise TenantConfigError(
+            f"tenant {tenant_id}: byok.api_key_env deve ser nome de variável válido")
+    if not environ.get(api_key_env):
+        raise TenantConfigError(
+            f"tenant {tenant_id}: variável de ambiente {api_key_env} não definida/vazia "
+            "(byok.api_key_env)")
+    model = raw.get("model")
+    if model is not None:
+        if not isinstance(model, str) or not BYOK_MODEL_RE.match(model.strip()):
+            raise TenantConfigError(
+                f"tenant {tenant_id}: byok.model inválido: {model!r}")
+        model = model.strip()
+    return ByokConfig(provider=provider, api_key_env=api_key_env, model=model)
+
+
 @dataclass
 class TenantConfig:
     tenant_id: str
@@ -98,7 +159,7 @@ class TenantConfig:
     model: str | None = None
     binary: str | None = None
     quotas: QuotaLimits | None = None
-    byok: dict[str, Any] = field(default_factory=dict)
+    byok: ByokConfig | None = None
 
 
 def parse_tenant_config(tenant_id: str, raw: dict[str, Any],
@@ -125,15 +186,14 @@ def parse_tenant_config(tenant_id: str, raw: dict[str, Any],
     model = brain_raw.get("model")
     binary = brain_raw.get("binary")
     quotas_raw = raw.get("quotas") or {}
-    byok = raw.get("byok") or {}
+    byok_raw = raw.get("byok") or {}
     if not isinstance(quotas_raw, dict):
         raise TenantConfigError(f"tenant {tenant_id}: quotas deve ser objeto")
-    if not isinstance(byok, dict):
-        raise TenantConfigError(f"tenant {tenant_id}: byok deve ser objeto")
     try:
         quotas = QuotaLimits.from_dict(quotas_raw, tenant_id=tenant_id) if quotas_raw else None
     except QuotaConfigError as exc:
         raise TenantConfigError(str(exc)) from exc
+    byok = parse_byok_config(byok_raw, environ, tenant_id)
     return TenantConfig(
         tenant_id=tenant_id,
         key_hashes=key_hashes,
@@ -141,7 +201,7 @@ def parse_tenant_config(tenant_id: str, raw: dict[str, Any],
         model=str(model) if model else None,
         binary=str(binary) if binary else None,
         quotas=quotas,
-        byok=dict(byok),
+        byok=byok,
     )
 
 
@@ -229,7 +289,17 @@ class TenantManager:
     def _default_brain(self, cfg: TenantConfig, root: Path):
         if cfg.brain_type == "mock":
             return MockBrain()
-        return OpenCodeBrain(root, model=cfg.model, binary=cfg.binary)
+        model = cfg.byok.model if (cfg.byok and cfg.byok.model) else cfg.model
+        env_overrides: dict[str, str] | None = None
+        if cfg.byok is not None:
+            secret = self.environ.get(cfg.byok.api_key_env)
+            if not secret:
+                raise TenantUnavailable(
+                    f"tenant {cfg.tenant_id}: segredo BYOK ausente "
+                    f"(byok.api_key_env={cfg.byok.api_key_env})")
+            env_overrides = {BYOK_PROVIDER_ENV[cfg.byok.provider]: secret}
+        return OpenCodeBrain(root, model=model, binary=cfg.binary,
+                             env_overrides=env_overrides)
 
     def get_daemon(self, tenant_id: str):
         with self._lock:
@@ -263,6 +333,8 @@ class TenantManager:
                 "brain": cfg.brain_type,
                 "model": cfg.model,
                 "quotas": cfg.quotas.to_dict() if cfg.quotas else {},
+                "byok": ({"provider": cfg.byok.provider, "model": cfg.byok.model}
+                         if cfg.byok else {}),
             }
             for tenant_id, cfg in sorted(self.tenants.items())
         ]

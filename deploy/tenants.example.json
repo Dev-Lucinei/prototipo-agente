@@ -9,12 +9,13 @@
         "duration_ms_per_day": 600000
       },
       "brain": {
-        "type": "opencode"
+        "type": "opencode",
+        "model": "opencode/deepseek-v4.1-flash-free"
       },
       "byok": {
-        "provider": "opencode",
-        "model": "opencode/deepseek-v4.1-flash-free",
-        "credentials": {}
+        "provider": "openrouter",
+        "api_key_env": "TAMAKOSHI_DEMO_BYOK_KEY",
+        "model": "openrouter/exemplo-modelo"
       }
     }
   }

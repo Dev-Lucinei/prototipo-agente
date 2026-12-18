@@ -180,8 +180,9 @@ class OpenCodeBrain:
                  attach_url: str | None = None, standalone: bool = False,
                  auto_permissions: bool = False, timeout: int = 300,
                  models: list[str] | None = None, event_log=None,
-                 usage_recorder=None) -> None:
+                 usage_recorder=None, env_overrides: dict[str, str] | None = None) -> None:
         self.home_root = Path(home_root)
+        self._env_overrides = {str(k): str(v) for k, v in (env_overrides or {}).items()}
         self.binary = resolve_opencode_binary(binary)
         self.model = model or os.environ.get("OPENCODE_MODEL") or None
         env_models = [m.strip() for m in
@@ -196,6 +197,22 @@ class OpenCodeBrain:
         self.timeout = timeout
         self.event_log = event_log
         self.usage_recorder = usage_recorder
+
+    def _redact(self, text: str | None) -> str | None:
+        if text is None:
+            return None
+        out = str(text)
+        for secret in self._env_overrides.values():
+            if secret:
+                out = out.replace(secret, "[REDACTED]")
+        return out
+
+    def _subprocess_env(self) -> dict[str, str] | None:
+        if not self._env_overrides:
+            return None
+        merged = dict(os.environ)
+        merged.update(self._env_overrides)
+        return merged
 
     def _record_usage(self, stdout: str, session_key: str, model: str | None) -> None:
         if self.usage_recorder is None:
@@ -228,7 +245,7 @@ class OpenCodeBrain:
             "duration_ms": int((time.monotonic() - started) * 1000),
         }
         if error:
-            entry["error"] = error[:200]
+            entry["error"] = (self._redact(error) or "")[:200]
         try:
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
             with self.log_path.open("a", encoding="utf-8") as handle:
@@ -382,15 +399,15 @@ class OpenCodeBrain:
         try:
             completed = subprocess.run(
                 command, cwd=self.home_root, capture_output=True, text=True,
-                timeout=self.timeout, check=False)
+                timeout=self.timeout, check=False, env=self._subprocess_env())
         except subprocess.TimeoutExpired as exc:
             raise BrainUnavailable(f"OpenCode não respondeu em {self.timeout}s") from exc
         text, _ = parse_opencode_events(completed.stdout)
-        error = parse_opencode_error(completed.stdout)
+        error = self._redact(parse_opencode_error(completed.stdout))
         if error and not text:
             raise BrainUnavailable(f"OpenCode retornou erro: {error}")
         if completed.returncode != 0 and not text:
-            detail = (completed.stderr or completed.stdout).strip()[-500:]
+            detail = self._redact((completed.stderr or completed.stdout).strip()[-500:])
             raise BrainUnavailable(f"OpenCode falhou (exit {completed.returncode}): {detail}")
         self._record_usage(completed.stdout, session_key, model)
         return text or completed.stdout.strip()
@@ -420,19 +437,19 @@ class OpenCodeBrain:
         try:
             completed = subprocess.run(
                 command, cwd=self.home_root, capture_output=True, text=True,
-                timeout=self.timeout, check=False)
+                timeout=self.timeout, check=False, env=self._subprocess_env())
         except subprocess.TimeoutExpired as exc:
             self._log_attempt(session_key, model, "timeout", started)
             raise BrainUnavailable(
                 f"OpenCode não respondeu em {self.timeout}s"
                 + (f" (modelo {model})" if model else "")) from exc
         text, new_session = parse_opencode_events(completed.stdout)
-        error = parse_opencode_error(completed.stdout)
+        error = self._redact(parse_opencode_error(completed.stdout))
         if error and not text:
             self._log_attempt(session_key, model, "error", started, error)
             raise BrainUnavailable(f"OpenCode retornou erro: {error}")
         if completed.returncode != 0 and not text:
-            detail = (completed.stderr or completed.stdout).strip()[-500:]
+            detail = self._redact((completed.stderr or completed.stdout).strip()[-500:])
             self._log_attempt(session_key, model, "error", started, detail)
             raise BrainUnavailable(f"OpenCode falhou (exit {completed.returncode}): {detail}")
         if new_session:

@@ -56,12 +56,12 @@ Fluxo real: `POST /api/chat` ou `POST /api/tools/call` com
 ### 2. Agente com BYOK para empresa regulada
 
 Um cliente exige que a chave do provedor de LLM fique na conta dele. O
-operador configura `byok.credentials` no JSON de tenants apenas como
-**referência** (`{"env": "ACME_OPENAI_KEY"}` ou `{"file": "/run/secrets/..."}`);
-a chave é resolvida em memória no runtime do tenant, passada ao subprocesso do
-cérebro e nunca aparece em log, auditoria, status ou repositório. O cliente
-controla provedor/modelo e paga o provedor diretamente; o operador cobra pelo
-runtime/governança.
+operador configura `byok` no JSON de tenants apenas como **referência**
+(`{"provider": "openai", "api_key_env": "ACME_OPENAI_KEY", "model": "..."}`);
+a chave é resolvida em memória no runtime do tenant, injetada somente no
+subprocesso do cérebro e nunca aparece em log, auditoria, status ou
+repositório. O cliente controla provedor/modelo e paga o provedor diretamente;
+o operador cobra pelo runtime/governança.
 
 ### 3. Governança e cobrança com cotas e auditoria
 
@@ -131,6 +131,8 @@ compose/build Docker) e instruções exatas em `docs/GIT-CI.md`.
 - `docs/INSTALACAO.md` — instalação local/Docker, env e evidências.
 - `docs/SEGURANCA.md` — modelo de exposição, ameaças e testes.
 - `docs/API.md` — endpoints multi-tenant, auth, uso, cotas e auditoria.
-- `docs/CUSTOS.md` — estimativas de custo/BYOK (sem preço oficial inventado).
+- `docs/CUSTOS.md` — cenários e fórmulas de custo estimado + BYOK.
 - `docs/GIT-CI.md` — criação do repo privado, push e proteção da main.
 - `docs/BENCHMARK.md` — comando exato, checkpoint e bloqueio de cota.
+- `FASE-11.md` … `FASE-16.md` — evidências TDD por entrega (tenancy,
+  segurança, auditoria, uso, cotas, BYOK).
