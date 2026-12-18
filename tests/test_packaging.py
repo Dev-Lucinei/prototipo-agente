@@ -120,6 +120,24 @@ class PackagingTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("Lint OK", proc.stdout)
 
+    def test_multi_tenant_demo_script_real_flow(self):
+        proc = subprocess.run([sys.executable, str(ROOT / "scripts" / "demo_multi_tenant.py")],
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        out = proc.stdout
+        self.assertIn("health (público): HTTP 200", out)
+        self.assertIn("status sem chave: HTTP 401", out)
+        self.assertIn("beta tenta aprovar aprovação de alpha: HTTP 200", out)
+        self.assertIn('"reason": "not_found"', out)
+        self.assertIn("beta tenta ler workspace de alpha", out)
+        self.assertIn("path_escape", out)
+        self.assertIn("alpha excede cota de ferramentas: HTTP 429", out)
+        self.assertIn("quota_exceeded", out)
+        self.assertIn("alpha chat 2 (cota diária): HTTP 429", out)
+        self.assertIn("alpha auditoria verify: HTTP 200", out)
+        self.assertIn('"valid": true', out)
+        self.assertNotIn("demo-alpha-key-nao-usar-em-producao", out)
+
 
 if __name__ == "__main__":
     unittest.main()
