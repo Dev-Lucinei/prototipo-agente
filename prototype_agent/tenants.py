@@ -21,6 +21,7 @@ from typing import Any, Callable
 
 from .core import init_home
 from .model import MockBrain, OpenCodeBrain
+from .quotas import QuotaConfigError, QuotaLimits
 
 
 class TenantConfigError(ValueError):
@@ -96,7 +97,7 @@ class TenantConfig:
     brain_type: str = "opencode"
     model: str | None = None
     binary: str | None = None
-    quotas: dict[str, Any] = field(default_factory=dict)
+    quotas: QuotaLimits | None = None
     byok: dict[str, Any] = field(default_factory=dict)
 
 
@@ -123,19 +124,23 @@ def parse_tenant_config(tenant_id: str, raw: dict[str, Any],
         raise TenantConfigError(f"tenant {tenant_id}: brain.type inválido: {brain_type!r}")
     model = brain_raw.get("model")
     binary = brain_raw.get("binary")
-    quotas = raw.get("quotas") or {}
+    quotas_raw = raw.get("quotas") or {}
     byok = raw.get("byok") or {}
-    if not isinstance(quotas, dict):
+    if not isinstance(quotas_raw, dict):
         raise TenantConfigError(f"tenant {tenant_id}: quotas deve ser objeto")
     if not isinstance(byok, dict):
         raise TenantConfigError(f"tenant {tenant_id}: byok deve ser objeto")
+    try:
+        quotas = QuotaLimits.from_dict(quotas_raw, tenant_id=tenant_id) if quotas_raw else None
+    except QuotaConfigError as exc:
+        raise TenantConfigError(str(exc)) from exc
     return TenantConfig(
         tenant_id=tenant_id,
         key_hashes=key_hashes,
         brain_type=brain_type,
         model=str(model) if model else None,
         binary=str(binary) if binary else None,
-        quotas=dict(quotas),
+        quotas=quotas,
         byok=dict(byok),
     )
 
@@ -245,7 +250,8 @@ class TenantManager:
                 raise TenantUnavailable(f"falha ao iniciar tenant {tenant_id}: {type(exc).__name__}") from exc
             # import tardio evita ciclo (daemon importa tenants em fase de servidor)
             from .daemon import AgentDaemon
-            daemon = AgentDaemon(root, brain=brain, tenant_id=tenant_id)
+            daemon = AgentDaemon(root, brain=brain, tenant_id=tenant_id,
+                                 quotas=cfg.quotas)
             self._daemons[tenant_id] = daemon
             return daemon
 
@@ -256,6 +262,7 @@ class TenantManager:
                 "tenant": tenant_id,
                 "brain": cfg.brain_type,
                 "model": cfg.model,
+                "quotas": cfg.quotas.to_dict() if cfg.quotas else {},
             }
             for tenant_id, cfg in sorted(self.tenants.items())
         ]

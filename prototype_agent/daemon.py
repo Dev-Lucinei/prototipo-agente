@@ -21,6 +21,7 @@ from .events import EventLog
 from .executor import CommandDenied, Executor
 from .model import BrainUnavailable, MockBrain, OpenCodeBrain
 from .policy import PolicyGate, evaluate_action, DEFAULT_TOOL_MODE, ToolMode
+from .quotas import QuotaExceeded, QuotaLimits
 from .tool_loop import ToolLoop, ToolLoopConfig, _args_summary
 from .tools import ToolContext, build_default_registry
 from .usage import UsageStore
@@ -45,8 +46,12 @@ const d=await r.json();log.textContent+='Agente: '+(d.reply||d.error)+'\\n';};
 class AgentDaemon:
     def __init__(self, home_root: str | Path, brain=None, allow_shell: bool = False,
                  tool_mode: str | ToolMode = DEFAULT_TOOL_MODE, *,
-                 tenant_id: str = "default", usage_store: UsageStore | None = None) -> None:
+                 tenant_id: str = "default", usage_store: UsageStore | None = None,
+                 quotas: QuotaLimits | dict | None = None) -> None:
         self.tenant_id = tenant_id
+        if isinstance(quotas, dict):
+            quotas = QuotaLimits.from_dict(quotas, tenant_id=tenant_id)
+        self.quotas: QuotaLimits | None = quotas
         self.home = AgentHome(Path(home_root))
         self.memory = MemoryStore(self.home)
         self.brain = brain or OpenCodeBrain(self.home.root)
@@ -220,6 +225,16 @@ class AgentDaemon:
             return evaluate_action("status", approved=approved)
         return evaluate_action("chat", approved=approved)
 
+    def quota_exceeded(self, kind: str) -> QuotaExceeded | None:
+        """Verifica cotas configuradas sem registrar uso/evento (sem efeito colateral)."""
+        if self.quotas is None:
+            return None
+        return self.quotas.check(self.usage.report(), kind, self.tenant_id)
+
+    def _quota_check_payload(self, kind: str) -> dict | None:
+        exceeded = self.quota_exceeded(kind)
+        return exceeded.to_dict() if exceeded is not None else None
+
     def _usage_tool_recorder(self, session_id: str):
         def record(payload: dict) -> None:
             self.usage.record("tool_call", session_id=session_id, **payload)
@@ -229,22 +244,28 @@ class AgentDaemon:
         message = message.strip()
         if not message:
             return "Mensagem vazia."
+        exceeded = self.quota_exceeded("chat_request")
+        if exceeded is not None:
+            raise exceeded
         started = time.monotonic()
-        ok = False
+        record_usage = True
         try:
             session = self.session(session_id)
             session.append("user", message)
             try:
                 reply = self._dispatch(message, session, approved_id=approved_id)
+            except QuotaExceeded:
+                record_usage = False
+                raise
             except (BrainUnavailable, CommandDenied) as exc:
                 reply = f"Não consegui concluir: {exc}"
             session.append("assistant", reply)
-            ok = True
             return reply
         finally:
-            self.usage.record("chat_request", session_id=session_id,
-                              duration_ms=int((time.monotonic() - started) * 1000),
-                              ok=ok, endpoint="chat")
+            if record_usage:
+                self.usage.record("chat_request", session_id=session_id,
+                                  duration_ms=int((time.monotonic() - started) * 1000),
+                                  ok=True, endpoint="chat")
 
     def _dispatch(self, message: str, session: Session, approved_id: str | None = None) -> str:
         approved = bool(approved_id and approved_id in self._approved_ids)
@@ -321,9 +342,12 @@ class AgentDaemon:
             event_log=self.event_log,
             system_context=system_context,
             usage_recorder=self._usage_tool_recorder(session.session_id),
+            quota_check=self._quota_check_payload,
         )
         loop = ToolLoop(registry=self.tool_registry, brain=self.brain, ctx=ctx, config=config)
         result = loop.run(message)
+        if result.status == "blocked" and result.reason == "quota_exceeded":
+            raise QuotaExceeded.from_dict(result.output or {})
 
         # Se houve aprovação pendente, retornar ação exata
         pending = [p for p in self._pending_approvals.values() if p.get("session_id") == session.session_id and not p.get("approved")]
@@ -418,6 +442,9 @@ class AgentDaemon:
 
     def call_tool(self, name: str, args: dict | None = None, *, session_id: str = "default",
                   approved_id: str | None = None) -> dict:
+        exceeded = self.quota_exceeded("tool_call")
+        if exceeded is not None:
+            return exceeded.to_dict()
         started = time.monotonic()
         result = self._call_tool_impl(name, args, session_id=session_id, approved_id=approved_id)
         payload = {
@@ -598,6 +625,17 @@ class AgentDaemon:
                        cancel_event: threading.Event | None = None,
                        session_id: str = "tool_task") -> dict:
         """Executa uma tarefa pelo tool loop (ferramentas + política)."""
+        exceeded = self.quota_exceeded("chat_request")
+        if exceeded is not None:
+            return {
+                "status": "blocked",
+                "summary": f"bloqueado (quota_exceeded); {exceeded}",
+                "iterations": 0,
+                "submitted": False,
+                "reason": "quota_exceeded",
+                "owner": "quota",
+                "output": exceeded.to_dict(),
+            }
         mode = mode or self.tool_mode
         ctx = ToolContext(workspace_root=self.home.root / "workspace")
         config = ToolLoopConfig(
@@ -607,6 +645,7 @@ class AgentDaemon:
             approver=approver or self._make_tool_approver(session_id),
             event_log=self.event_log,
             usage_recorder=self._usage_tool_recorder(session_id),
+            quota_check=self._quota_check_payload,
             cancel_event=cancel_event,
         )
         loop = ToolLoop(registry=self.tool_registry, brain=self.brain, ctx=ctx, config=config)
@@ -878,6 +917,8 @@ def make_server(daemon: AgentDaemon | None = None, host: str = "127.0.0.1",
                     reply = active.chat(str(payload.get("message", "")),
                                         str(payload.get("session_id", "default")))
                     self._send_json(200, {"reply": reply})
+                except QuotaExceeded as exc:
+                    self._send_json(429, exc.to_dict())
                 except Exception as exc:
                     self._send_json(500, {"ok": False, "error_code": "internal_error",
                                           "message": str(exc), "details": {}})
@@ -895,7 +936,10 @@ def make_server(daemon: AgentDaemon | None = None, host: str = "127.0.0.1",
                     else:
                         result = active.call_tool(name, args if isinstance(args, dict) else None,
                                                   session_id=session_id, approved_id=approved_id)
-                    self._send_json(200, result)
+                    status = 429 if result.get("error_code") == "quota_exceeded" else 200
+                    self._send_json(status, result)
+                except QuotaExceeded as exc:
+                    self._send_json(429, exc.to_dict())
                 except Exception as exc:
                     self._send_json(500, {"ok": False, "error_code": "internal_error",
                                           "message": str(exc), "details": {}})

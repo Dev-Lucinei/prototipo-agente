@@ -11,6 +11,7 @@ from pathlib import Path
 from .core import init_home
 from .daemon import AgentDaemon, SecurityError, background, serve
 from .model import MockBrain, OpenCodeBrain, doctor
+from .quotas import QuotaExceeded
 from .tenants import TenantConfigError, TenantManager, sha256_text
 
 DEFAULT_HOME = Path(__file__).resolve().parent.parent / "home"
@@ -136,7 +137,11 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "background":
         background(daemon, interval=args.interval)
     elif args.command == "chat":
-        print(daemon.chat(args.message, session_id=args.session))
+        try:
+            print(daemon.chat(args.message, session_id=args.session))
+        except QuotaExceeded as exc:
+            print(f"erro de cota: {exc}", file=sys.stderr)
+            return 2
     elif args.command == "status":
         print(json.dumps(daemon.status(), ensure_ascii=False, indent=2))
     elif args.command == "doctor":
