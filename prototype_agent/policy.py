@@ -21,6 +21,20 @@ class ActionClass(str, Enum):
     C = "C"
 
 
+class ToolMode(str, Enum):
+    READ_ONLY = "read_only"
+    APPROVE_WRITES = "approve_writes"  # PADRÃO
+    APPROVE_EXEC = "approve_exec"
+    FULL_ACCESS = "full_access"
+
+
+DEFAULT_TOOL_MODE = ToolMode.APPROVE_WRITES
+
+# Ferramentas B consideradas "escrita" (auto em approve-exec). Execução B não.
+_WRITE_B_TOOLS = {"write_file", "edit_file", "apply_patch"}
+_EXEC_B_TOOLS = {"run_command"}
+
+
 @dataclass
 class PolicyDecision:
     action: str
@@ -128,9 +142,192 @@ def evaluate_action(action: str, command: str | None = None,
     return decision
 
 
+def _coerce_tool_mode(mode):
+    if isinstance(mode, ToolMode):
+        return mode
+    if isinstance(mode, str):
+        # aceitar nomes documentados com hífen ou underscore
+        normalized = mode.strip().lower().replace("-", "_")
+        for m in ToolMode:
+            if m.value == normalized:
+                return m
+        try:
+            return ToolMode(normalized)
+        except ValueError:
+            return None
+    return None
+
+
+def evaluate_tool_call(
+    tool_name: str,
+    tool_class,
+    mode=DEFAULT_TOOL_MODE,
+    *,
+    sensitive: bool = False,
+    approved: bool = False,
+    command: str | None = None,
+    detail: str | None = None,
+) -> PolicyDecision:
+    """Avalia chamada de ferramenta segundo matriz A/B/C x modo.
+
+    Falha segura: modo inválido ou configuração desconhecida => negado.
+    Sensível => sempre C com aprovação explícita (nenhum modo burla).
+    """
+    mode_obj = _coerce_tool_mode(mode)
+    if mode_obj is None:
+        return PolicyDecision(
+            action=tool_name,
+            action_class=ActionClass.C,
+            allowed=False,
+            requires_approval=False,
+            reason=f"configuração inválida de modo: {mode!r} (fail-safe)",
+            command=command,
+            detail=detail,
+        )
+
+    # normalize class
+    if isinstance(tool_class, ActionClass):
+        cls = tool_class
+    else:
+        try:
+            cls = ActionClass(str(tool_class))
+        except Exception:
+            return PolicyDecision(
+                action=tool_name,
+                action_class=ActionClass.C,
+                allowed=False,
+                requires_approval=False,
+                reason=f"classe de ferramenta inválida: {tool_class!r} (fail-safe)",
+                command=command,
+                detail=detail,
+            )
+
+    # Sensitive access is always class C with explicit approval.
+    # Nunca em read-only (nenhum modo burla sensíveis).
+    if sensitive:
+        if mode_obj == ToolMode.READ_ONLY:
+            return PolicyDecision(
+                action=tool_name,
+                action_class=ActionClass.C,
+                allowed=False,
+                requires_approval=False,
+                reason="modo read-only bloqueia acesso a caminho sensível",
+                command=command,
+                detail=detail,
+            )
+        if approved:
+            return PolicyDecision(
+                action=tool_name,
+                action_class=ActionClass.C,
+                allowed=True,
+                requires_approval=False,
+                reason="aprovação explícita concedida para acesso sensível (classe C)",
+                command=command,
+                detail=detail,
+            )
+        return PolicyDecision(
+            action=tool_name,
+            action_class=ActionClass.C,
+            allowed=False,
+            requires_approval=True,
+            reason="acesso a caminho sensível exige aprovação explícita (classe C)",
+            command=command,
+            detail=detail,
+        )
+
+    # read-only: only A
+    if mode_obj == ToolMode.READ_ONLY:
+        if cls == ActionClass.A:
+            return PolicyDecision(action=tool_name, action_class=cls, allowed=True,
+                                  requires_approval=False, reason="modo read-only: classe A automática",
+                                  command=command, detail=detail)
+        return PolicyDecision(action=tool_name, action_class=cls, allowed=False,
+                              requires_approval=False,
+                              reason=f"modo read-only bloqueia classe {cls.value}",
+                              command=command, detail=detail)
+
+    # approve-writes (default): A auto; B/C approval
+    if mode_obj == ToolMode.APPROVE_WRITES:
+        if cls == ActionClass.A:
+            return PolicyDecision(action=tool_name, action_class=cls, allowed=True,
+                                  requires_approval=False, reason="classe A automática",
+                                  command=command, detail=detail)
+        if approved:
+            return PolicyDecision(action=tool_name, action_class=cls, allowed=True,
+                                  requires_approval=False,
+                                  reason=f"aprovação explícita concedida para classe {cls.value}",
+                                  command=command, detail=detail)
+        return PolicyDecision(action=tool_name, action_class=cls, allowed=False,
+                              requires_approval=True,
+                              reason=f"classe {cls.value} requer aprovação explícita no modo approve-writes",
+                              command=command, detail=detail)
+
+    # approve-exec: A auto; write B auto; exec B approval; C approval
+    if mode_obj == ToolMode.APPROVE_EXEC:
+        if cls == ActionClass.A:
+            return PolicyDecision(action=tool_name, action_class=cls, allowed=True,
+                                  requires_approval=False, reason="classe A automática",
+                                  command=command, detail=detail)
+        if cls == ActionClass.B:
+            is_exec = tool_name in _EXEC_B_TOOLS or (tool_name not in _WRITE_B_TOOLS and tool_name.startswith("run_"))
+            if not is_exec:
+                return PolicyDecision(action=tool_name, action_class=cls, allowed=True,
+                                      requires_approval=False,
+                                      reason="modo approve-exec: escrita classe B automática",
+                                      command=command, detail=detail)
+            if approved:
+                return PolicyDecision(action=tool_name, action_class=cls, allowed=True,
+                                      requires_approval=False,
+                                      reason="aprovação explícita concedida para execução classe B",
+                                      command=command, detail=detail)
+            return PolicyDecision(action=tool_name, action_class=cls, allowed=False,
+                                  requires_approval=True,
+                                  reason="execução classe B requer aprovação explícita no modo approve-exec",
+                                  command=command, detail=detail)
+        # C
+        if approved:
+            return PolicyDecision(action=tool_name, action_class=cls, allowed=True,
+                                  requires_approval=False,
+                                  reason="aprovação explícita concedida para classe C",
+                                  command=command, detail=detail)
+        return PolicyDecision(action=tool_name, action_class=cls, allowed=False,
+                              requires_approval=True,
+                              reason="classe C requer aprovação explícita",
+                              command=command, detail=detail)
+
+    # full-access: A/B auto; C approval
+    if mode_obj == ToolMode.FULL_ACCESS:
+        if cls in (ActionClass.A, ActionClass.B):
+            return PolicyDecision(action=tool_name, action_class=cls, allowed=True,
+                                  requires_approval=False,
+                                  reason=f"modo full-access: classe {cls.value} automática",
+                                  command=command, detail=detail)
+        if approved:
+            return PolicyDecision(action=tool_name, action_class=cls, allowed=True,
+                                  requires_approval=False,
+                                  reason="aprovação explícita concedida para classe C",
+                                  command=command, detail=detail)
+        return PolicyDecision(action=tool_name, action_class=cls, allowed=False,
+                              requires_approval=True,
+                              reason="classe C requer aprovação explícita mesmo em full-access",
+                              command=command, detail=detail)
+
+    # unreachable, but fail safe
+    return PolicyDecision(action=tool_name, action_class=ActionClass.C, allowed=False,
+                          requires_approval=False, reason="modo não tratado (fail-safe)",
+                          command=command, detail=detail)
+
+
 class PolicyGate:
     """Wrapper simples para avaliação de política."""
 
     def evaluate(self, action: str, command: str | None = None,
                  detail: str | None = None, approved: bool = False) -> PolicyDecision:
         return evaluate_action(action, command=command, detail=detail, approved=approved)
+
+    def evaluate_tool(self, tool_name: str, tool_class,
+                      mode=DEFAULT_TOOL_MODE, *, sensitive: bool = False,
+                      approved: bool = False, command: str | None = None,
+                      detail: str | None = None) -> PolicyDecision:
+        return evaluate_tool_call(tool_name, tool_class, mode, sensitive=sensitive,
+                                  approved=approved, command=command, detail=detail)

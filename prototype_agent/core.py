@@ -30,6 +30,32 @@ CONTEXT_FILES = [
 ]
 
 
+def init_home(root: str | Path, template: str | Path | None = None) -> dict:
+    """Cria a estrutura da casa do agente e, opcionalmente, copia um template.
+
+    Nunca sobrescreve arquivos existentes. O template é usado para semear
+    identidade/memória iniciais (sem state/agents/workspace do template).
+    """
+    home = AgentHome(Path(root))
+    copied: list[str] = []
+    if template is not None:
+        tpl = Path(template).expanduser().resolve()
+        if tpl.exists() and tpl != home.root:
+            for name in ("AGENTS.md", "IDENTITY.md", "SOUL.md", "USER.md",
+                         "MEMORY.md"):
+                src = tpl / name
+                dst = home.root / name
+                if src.is_file() and not dst.exists():
+                    shutil.copyfile(src, dst)
+                    copied.append(name)
+            src_cfg = tpl / "config" / "schedules.json"
+            dst_cfg = home.root / "config" / "schedules.json"
+            if src_cfg.is_file() and not dst_cfg.exists():
+                shutil.copyfile(src_cfg, dst_cfg)
+                copied.append("config/schedules.json")
+    return {"ok": True, "home": str(home.root), "copied": copied}
+
+
 def utcnow() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 

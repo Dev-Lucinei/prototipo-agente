@@ -1,5 +1,11 @@
 __pycache__/
 *.pyc
+.env
+deploy/tenants.json
 home/state/
 home/agents/
+home/workspace/
+home/memory/
 *.zip
+bench_results.json
+bench_checkpoint.json

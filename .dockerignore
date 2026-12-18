@@ -1,0 +1,14 @@
+.__pycache__
+**/__pycache__
+*.pyc
+.git
+.github
+tests
+bench_results.json
+bench_checkpoint.json
+home/state
+home/agents
+home/workspace
+home/memory
+.env
+deploy/tenants.json

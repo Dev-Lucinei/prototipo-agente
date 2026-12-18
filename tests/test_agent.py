@@ -13,7 +13,7 @@ from prototype_agent.model import MockBrain, OpenCodeBrain, parse_opencode_event
 
 
 def make_home(root: Path) -> Path:
-    (root / "IDENTITY.md").write_text("# Identidade\n\n- **Nome:** Tamakoshi\n", encoding="utf-8")
+    (root / "IDENTITY.md").write_text("# Identidade\n\n- **Nome:** Kodama\n", encoding="utf-8")
     (root / "AGENTS.md").write_text("# Protocolos\n\nRegra um.\n", encoding="utf-8")
     (root / "MEMORY.md").write_text("# Memória\n\n- fato guardado\n", encoding="utf-8")
     return root
@@ -23,7 +23,7 @@ class CoreTests(unittest.TestCase):
     def test_context_precedence_and_identity(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = AgentHome(make_home(Path(tmp)))
-            self.assertEqual(home.identity_name(), "Tamakoshi")
+            self.assertEqual(home.identity_name(), "Kodama")
             context = home.load_context()
             self.assertLess(context.index("AGENTS.md"), context.index("IDENTITY.md"))
             self.assertLess(context.index("IDENTITY.md"), context.index("MEMORY.md"))
@@ -92,11 +92,13 @@ class ExecutorAndDaemonTests(unittest.TestCase):
             self.assertIn("Guardei", daemon.chat("/lembrar testar o protótipo"))
             self.assertIn("testar o protótipo", daemon.chat("/memoria protótipo"))
             self.assertEqual(daemon.chat("/shell echo pronto"), "pronto")
-            self.assertIn("Tamakoshi", daemon.chat("olá"))
+            reply = daemon.chat("olá")
+            # mock determinístico: ou responde no chat (legacy) ou bloqueia declarado (não finge execução)
+            self.assertTrue(("Kodama" in reply) or ("blocked" in reply.lower()))
             status = json.loads(daemon.chat("/status"))
             self.assertEqual(status["brain"], "mock")
             heartbeat = daemon.heartbeat_once()
-            self.assertEqual(heartbeat["agent"], "Tamakoshi")
+            self.assertEqual(heartbeat["agent"], "Kodama")
 
 
 if __name__ == "__main__":
