@@ -1,4 +1,4 @@
-"""Camada de ferramentas (tool calling) do Tamakoshi.
+"""Camada de ferramentas (tool calling) do Kodama.
 
 Núcleo: registro, schemas JSON, validação, despacho e ferramentas.
 Somente biblioteca padrão. Todas as ferramentas retornam:

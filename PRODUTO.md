@@ -1,8 +1,8 @@
-# Tamakoshi — produto
+# Kodama — produto
 
 ## Proposta de valor
 
-Tamakoshi é um **agente de IA operacional com casa própria** (identidade,
+Kodama é um **agente de IA operacional com casa própria** (identidade,
 memória, sessões e workspace persistentes) que executa tarefas reais via
 ferramentas auditadas, com política de permissão A/B/C, aprovação explícita
 para ações sensíveis, isolamento por cliente (tenant), cotas e BYOK.
@@ -18,7 +18,7 @@ O que dói hoje no mercado de "agentes":
 - ausência de trilha de auditoria confiável para cobrar e para prestar contas;
 - ferramentas que fingem execução (mock) em vez de mostrar evidência real.
 
-O Tamakoshi resolve com: loop de ferramentas estrito (protocolo JSON único),
+O Kodama resolve com: loop de ferramentas estrito (protocolo JSON único),
 confinamento lógico de workspace, aprovação com fingerprint do alvo, auditoria
 append-only por tenant, medição de uso/cotas por tenant e BYOK por cliente.
 
@@ -42,7 +42,7 @@ milhares de tenants simultâneos, ou ambientes que exigem sandbox de kernel
 
 ### 1. Assistente de engenharia por cliente (multi-tenant)
 
-Uma consultoria atende 5 clientes com o mesmo servidor Tamakoshi. Cada cliente
+Uma consultoria atende 5 clientes com o mesmo servidor Kodama. Cada cliente
 tem sua própria `api_key`, sua casa isolada (`tenants/<id>/workspace`,
 sessões, memória e auditoria) e sua cota. O cliente A pede "liste os arquivos
 e rode os testes"; o cliente B não consegue ler nem escrever no workspace de A
@@ -88,10 +88,10 @@ prestação de contas.
 ## Instalação e operação (visão geral)
 
 - Local, one-liner a partir do checkout:
-  `bash scripts/install.sh --dir "$HOME/tamakoshi"`
+  `bash scripts/install.sh --dir "$HOME/kodama"`
   (detalhes e evidência em `docs/INSTALACAO.md`)
 - Docker/Compose: `Dockerfile` + `docker-compose.yml` com serviços `init`,
-  `daemon` (heartbeat), `app` (web/API) e volume `tamakoshi_state`.
+  `daemon` (heartbeat), `app` (web/API) e volume `kodama_state`.
   **Honestidade:** neste ambiente de desenvolvimento o Docker não está
   instalado, então `docker build`/`docker compose up` não foram executados
   aqui; foram validados YAML/sintaxe e o fluxo local equivalente. Veja
@@ -111,10 +111,10 @@ Copie `.env.example` para `.env` (ignorado pelo git) e ajuste:
 
 | Variável | Uso |
 |---|---|
-| `TAMAKOSHI_HOME` | casa do agente (estado/workspace/sessões) |
-| `TAMAKOSHI_TENANTS_FILE` | JSON de tenants; habilita auth multi-tenant |
-| `TAMAKOSHI_TEMPLATE_HOME` | template para semear casa de tenant |
-| `TAMAKOSHI_ALLOW_NON_LOOPBACK` | libera bind não-loopback (exige auth) |
+| `KODAMA_HOME` | casa do agente (estado/workspace/sessões) |
+| `KODAMA_TENANTS_FILE` | JSON de tenants; habilita auth multi-tenant |
+| `KODAMA_TEMPLATE_HOME` | template para semear casa de tenant |
+| `KODAMA_ALLOW_NON_LOOPBACK` | libera bind não-loopback (exige auth) |
 | `OPENCODE_BIN` | binário do OpenCode |
 | `OPENCODE_MODEL` / `OPENCODE_MODELS` | modelo ou rotação de modelos |
 | `OPENCODE_AGENT` | agente OpenCode |

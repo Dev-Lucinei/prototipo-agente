@@ -46,7 +46,7 @@ class Phase4Tests(unittest.TestCase):
                 Path(tmp), binary=str(make_fake(Path(tmp))),
                 models=["opencode/limitado-free", "opencode/bom-free"])
             answer = brain.complete(
-                "ctx", [{"role": "user", "content": "oi"}], "Tamakoshi")
+                "ctx", [{"role": "user", "content": "oi"}], "Kodama")
             self.assertEqual(answer, "respondeu opencode/bom-free")
 
     def test_falls_back_when_first_model_times_out(self):
@@ -55,7 +55,7 @@ class Phase4Tests(unittest.TestCase):
                 Path(tmp), binary=str(make_fake(Path(tmp))), timeout=1,
                 models=["opencode/travado-free", "opencode/bom-free"])
             answer = brain.complete(
-                "ctx", [{"role": "user", "content": "oi"}], "Tamakoshi")
+                "ctx", [{"role": "user", "content": "oi"}], "Kodama")
             self.assertEqual(answer, "respondeu opencode/bom-free")
 
     def test_all_models_failing_raises_with_last_error(self):
@@ -65,7 +65,7 @@ class Phase4Tests(unittest.TestCase):
                 models=["opencode/limitado-free"])
             with self.assertRaisesRegex(BrainUnavailable, "Free usage limit"):
                 brain.complete(
-                    "ctx", [{"role": "user", "content": "oi"}], "Tamakoshi")
+                    "ctx", [{"role": "user", "content": "oi"}], "Kodama")
 
 
 if __name__ == "__main__":

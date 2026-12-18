@@ -2,7 +2,7 @@
 
 Adaptado de `scripts/validate-subagent-summary.py` do projeto
 opencode-orchestrator (MIT License, Copyright (c) 2026 Lucinei), com ajustes
-de API para uso como biblioteca no protótipo Tamakoshi.
+de API para uso como biblioteca no protótipo Kodama.
 
 Regra semântica explícita: `done` != `accepted`/`approved`.
 `done` significa execução técnica concluída com evidência verificável;

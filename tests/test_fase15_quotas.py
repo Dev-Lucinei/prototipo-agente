@@ -26,7 +26,7 @@ TENANTS = {
 
 def make_home(root: Path) -> Path:
     root.mkdir(parents=True, exist_ok=True)
-    (root / "IDENTITY.md").write_text("# Identidade\n\n- **Nome:** Tamakoshi\n", encoding="utf-8")
+    (root / "IDENTITY.md").write_text("# Identidade\n\n- **Nome:** Kodama\n", encoding="utf-8")
     (root / "AGENTS.md").write_text("# Protocolos\n\nRegra um.\n", encoding="utf-8")
     (root / "MEMORY.md").write_text("# Memória\n\n- fato\n", encoding="utf-8")
     return root

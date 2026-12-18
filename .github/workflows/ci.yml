@@ -32,4 +32,4 @@ jobs:
       - name: Validar compose
         run: docker compose -f docker-compose.yml config -q
       - name: Build da imagem
-        run: docker build -t tamakoshi:ci .
+        run: docker build -t kodama:ci .

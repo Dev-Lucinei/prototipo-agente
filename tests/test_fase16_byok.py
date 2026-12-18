@@ -115,7 +115,7 @@ class ByokBrainTests(unittest.TestCase):
             tm = TenantManager.from_file(base, cfg, environ=ENV, template_home=template)
             daemon = tm.get_daemon("alpha")
             self.assertIsInstance(daemon.brain, OpenCodeBrain)
-            reply = daemon.brain.complete("ctx", [{"role": "user", "content": "oi"}], "Tamakoshi")
+            reply = daemon.brain.complete("ctx", [{"role": "user", "content": "oi"}], "Kodama")
             self.assertEqual(reply, "resposta-byok-ok")
             self.assertIn("OPENAI_API_KEY", daemon.brain._env_overrides)
             self.assertEqual(daemon.brain._env_overrides["OPENAI_API_KEY"], SECRET)
@@ -146,7 +146,7 @@ class ByokBrainTests(unittest.TestCase):
             tm = TenantManager.from_file(base, cfg, environ=ENV, template_home=template)
             daemon = tm.get_daemon("alpha")
             with self.assertRaises(BrainUnavailable) as cm:
-                daemon.brain.complete("ctx", [{"role": "user", "content": "oi"}], "Tamakoshi")
+                daemon.brain.complete("ctx", [{"role": "user", "content": "oi"}], "Kodama")
             message = str(cm.exception)
             self.assertIn("[REDACTED]", message)
             self.assertNotIn(SECRET, message)

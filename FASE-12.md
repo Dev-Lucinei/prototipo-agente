@@ -11,7 +11,7 @@
 
 - `enforce_bind_policy` / `SecurityError` em `prototype_agent/daemon.py`:
   hosts não-loopback (`0.0.0.0`, `::`, IP externo) são recusados por padrão;
-  `TAMAKOSHI_ALLOW_NON_LOOPBACK=1`/`--allow-non-loopback` só libera com
+  `KODAMA_ALLOW_NON_LOOPBACK=1`/`--allow-non-loopback` só libera com
   `tenant_manager` (auth) habilitado.
 - Endurecimento HTTP: limite de corpo (`413 payload_too_large`), JSON estrito
   (`400 invalid_json`), headers `Cache-Control: no-store` e

@@ -469,7 +469,7 @@ class MockBrain:
 
     name = "mock"
 
-    def __init__(self, agent_name: str = "Tamakoshi"):
+    def __init__(self, agent_name: str = "Kodama"):
         self.agent_name = agent_name
 
     def complete(self, system: str, messages: list[dict], agent_name: str,

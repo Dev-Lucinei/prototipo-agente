@@ -16,14 +16,14 @@ gh auth status
 A partir da raiz do projeto (`prototipo-agente`):
 
 ```bash
-gh repo create tamakoshi --private --source=. --remote=origin
+gh repo create kodama --private --source=. --remote=origin
 git push -u origin feat/tool-layer
 ```
 
 Se preferir criar pelo navegador, crie o repo privado vazio e rode:
 
 ```bash
-git remote add origin git@github.com:<SEU_USUARIO>/tamakoshi.git
+git remote add origin git@github.com:<SEU_USUARIO>/kodama.git
 git push -u origin feat/tool-layer
 ```
 
@@ -34,7 +34,7 @@ Após revisão/aceite da usuária (merge feito só por ela):
 ```bash
 git checkout -b main
 git push -u origin main
-gh api -X PUT repos/<SEU_USUARIO>/tamakoshi/branches/main/protection \
+gh api -X PUT repos/<SEU_USUARIO>/kodama/branches/main/protection \
   -F required_status_checks.strict=true \
   -F required_status_checks.contexts[]="test (3.11)" \
   -F required_status_checks.contexts[]="test (3.12)" \
@@ -54,7 +54,7 @@ Alternativa pela UI: Settings → Branches → Add branch protection rule →
 - **test** (Python 3.11 e 3.12): `python3 scripts/lint.py` e
   `python3 -m unittest discover -s tests -v`.
 - **docker**: `docker compose -f docker-compose.yml config -q` e
-  `docker build -t tamakoshi:ci .`.
+  `docker build -t kodama:ci .`.
 
 ## 5. Instalação remota (depois do push)
 
@@ -62,14 +62,14 @@ O instalador de uma linha via `curl` usa o tarball do repo privado (o `curl`
 precisa de token/autenticação para repo privado). Exemplo com `gh`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/<SEU_USUARIO>/tamakoshi/main/scripts/install.sh \
-  | TAMAKOSHI_TARBALL_URL=https://github.com/<SEU_USUARIO>/tamakoshi/archive/refs/heads/main.tar.gz \
-    bash -s -- --dir "$HOME/tamakoshi"
+curl -fsSL https://raw.githubusercontent.com/<SEU_USUARIO>/kodama/main/scripts/install.sh \
+  | KODAMA_TARBALL_URL=https://github.com/<SEU_USUARIO>/kodama/archive/refs/heads/main.tar.gz \
+    bash -s -- --dir "$HOME/kodama"
 ```
 
 Para repo privado, baixe com `gh repo clone` e rode o instalador local:
 
 ```bash
-gh repo clone <SEU_USUARIO>/tamakoshi
-cd tamakoshi && bash scripts/install.sh --dir "$HOME/tamakoshi"
+gh repo clone <SEU_USUARIO>/kodama
+cd kodama && bash scripts/install.sh --dir "$HOME/kodama"
 ```

@@ -5,7 +5,7 @@ services:
     build: .
     command: ["--home", "/data", "init", "--template", "/app/home"]
     volumes:
-      - tamakoshi_state:/data
+      - kodama_state:/data
     restart: "no"
 
   # Processo de fundo (heartbeat/agendamentos) compartilhando o estado.
@@ -16,7 +16,7 @@ services:
       init:
         condition: service_completed_successfully
     volumes:
-      - tamakoshi_state:/data
+      - kodama_state:/data
     restart: unless-stopped
 
   # App: web/API local. Publica somente em loopback do host; use reverse proxy
@@ -32,7 +32,7 @@ services:
       - "--port"
       - "8765"
       - "--tenants-file"
-      - "/etc/tamakoshi/tenants.json"
+      - "/etc/kodama/tenants.json"
       - "--template-home"
       - "/app/home"
     depends_on:
@@ -41,16 +41,16 @@ services:
       daemon:
         condition: service_started
     environment:
-      TAMAKOSHI_ALLOW_NON_LOOPBACK: "1"
-      TAMAKOSHI_TENANTS_FILE: "/etc/tamakoshi/tenants.json"
+      KODAMA_ALLOW_NON_LOOPBACK: "1"
+      KODAMA_TENANTS_FILE: "/etc/kodama/tenants.json"
       OPENCODE_BIN: "${OPENCODE_BIN:-opencode}"
       OPENCODE_MODELS: "${OPENCODE_MODELS:-}"
     ports:
       - "127.0.0.1:8765:8765"
     volumes:
-      - tamakoshi_state:/data
-      - ./deploy:/etc/tamakoshi:ro
+      - kodama_state:/data
+      - ./deploy:/etc/kodama:ro
     restart: unless-stopped
 
 volumes:
-  tamakoshi_state:
+  kodama_state:

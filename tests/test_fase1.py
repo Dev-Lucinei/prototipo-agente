@@ -51,7 +51,7 @@ class OpenCodeContinuityTests(unittest.TestCase):
             reply = brain.complete(
                 "CONTEXTO-COMPLETO",
                 [{"role": "user", "content": "primeira"}],
-                "Tamakoshi", session_key="default")
+                "Kodama", session_key="default")
             self.assertEqual(reply, "resposta do cérebro")
 
             brain.complete(
@@ -59,7 +59,7 @@ class OpenCodeContinuityTests(unittest.TestCase):
                 [{"role": "user", "content": "primeira"},
                  {"role": "assistant", "content": "resposta do cérebro"},
                  {"role": "user", "content": "segunda"}],
-                "Tamakoshi", session_key="default")
+                "Kodama", session_key="default")
 
             calls = [json.loads(line) for line in
                      (Path(tmp) / "fake-opencode-calls.jsonl")
@@ -81,7 +81,7 @@ class OpenCodeContinuityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             brain = OpenCodeBrain(Path(tmp), binary="/nao/existe/opencode")
             with self.assertRaises(BrainUnavailable):
-                brain.complete("ctx", [{"role": "user", "content": "oi"}], "Tamakoshi")
+                brain.complete("ctx", [{"role": "user", "content": "oi"}], "Kodama")
 
 
 class HttpApiTests(unittest.TestCase):
@@ -96,7 +96,7 @@ class HttpApiTests(unittest.TestCase):
                 with urllib.request.urlopen(
                         f"http://127.0.0.1:{port}/api/status", timeout=5) as response:
                     status = json.loads(response.read().decode("utf-8"))
-                self.assertEqual(status["agent"], "Tamakoshi")
+                self.assertEqual(status["agent"], "Kodama")
                 self.assertEqual(status["brain"], "mock")
 
                 request = urllib.request.Request(
@@ -105,7 +105,7 @@ class HttpApiTests(unittest.TestCase):
                     headers={"Content-Type": "application/json"}, method="POST")
                 with urllib.request.urlopen(request, timeout=5) as response:
                     payload = json.loads(response.read().decode("utf-8"))
-                self.assertIn("Tamakoshi", payload["reply"])
+                self.assertIn("Kodama", payload["reply"])
             finally:
                 server.shutdown()
                 server.server_close()

@@ -19,7 +19,7 @@ from prototype_agent.model import MockBrain
 
 
 def make_home(root: Path) -> Path:
-    (root / "IDENTITY.md").write_text("# Identidade\n\n- **Nome:** Tamakoshi\n", encoding="utf-8")
+    (root / "IDENTITY.md").write_text("# Identidade\n\n- **Nome:** Kodama\n", encoding="utf-8")
     (root / "AGENTS.md").write_text("# Protocolos\n\nRegra um.\n", encoding="utf-8")
     (root / "MEMORY.md").write_text("# Memória\n\n- fato guardado\n", encoding="utf-8")
     return root
@@ -71,7 +71,7 @@ class PackagingTests(unittest.TestCase):
                              timeout=5) as resp:
                     body = json.loads(resp.read().decode())
                 self.assertTrue(body["ok"])
-                self.assertEqual(body["service"], "tamakoshi")
+                self.assertEqual(body["service"], "kodama")
             finally:
                 server.shutdown()
                 server.server_close()
@@ -79,13 +79,13 @@ class PackagingTests(unittest.TestCase):
     def test_repo_has_packaging_artifacts(self):
         self.assertTrue((ROOT / "Dockerfile").is_file())
         compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
-        for token in ("services:", "init:", "daemon:", "app:", "tamakoshi_state:"):
+        for token in ("services:", "init:", "daemon:", "app:", "kodama_state:"):
             self.assertIn(token, compose)
         self.assertTrue((ROOT / ".github" / "workflows" / "ci.yml").is_file())
         self.assertIn("unittest", (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
         env_example = (ROOT / ".env.example").read_text(encoding="utf-8")
-        self.assertIn("TAMAKOSHI_TENANTS_FILE", env_example)
-        self.assertIn("TAMAKOSHI_ALLOW_NON_LOOPBACK", env_example)
+        self.assertIn("KODAMA_TENANTS_FILE", env_example)
+        self.assertIn("KODAMA_ALLOW_NON_LOOPBACK", env_example)
 
     @unittest.skipUnless(subprocess.run(["bash", "-c", "true"]).returncode == 0, "bash ausente")
     def test_install_script_clean_temp_dir(self):
@@ -97,7 +97,7 @@ class PackagingTests(unittest.TestCase):
                 capture_output=True, text=True, timeout=60)
             self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
             self.assertIn("Instalação OK", proc.stdout)
-            wrapper = target / "bin" / "tamakoshi"
+            wrapper = target / "bin" / "kodama"
             self.assertTrue(wrapper.is_file())
             run = subprocess.run([str(wrapper), "--brain", "mock", "status"],
                                  capture_output=True, text=True, timeout=30)

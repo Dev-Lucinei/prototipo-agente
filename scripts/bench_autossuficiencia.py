@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Benchmark de autossuficiência do Tamakoshi (A-E), 2 rodadas.
+"""Benchmark de autossuficiência do Kodama (A-E), 2 rodadas.
 
-Executa o próprio Tamakoshi (daemon+ToolLoop) com cérebro OpenCode real
+Executa o próprio Kodama (daemon+ToolLoop) com cérebro OpenCode real
 em workspaces temporários. Não usa mock. Registra saída real, eventos de
 auditoria da camada de ferramentas e resultado dos testes do repo temporário.
 

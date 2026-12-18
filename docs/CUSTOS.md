@@ -1,11 +1,11 @@
 # Custos e BYOK
 
 > **Natureza deste documento:** cenários e fórmulas são **estimativas** para
-> planejamento. O Tamakoshi **não embute preços de provedor**; qualquer valor
+> planejamento. O Kodama **não embute preços de provedor**; qualquer valor
 > em moeda deve ser preenchido pelo operador com a tabela vigente do contrato
 > do provedor. Nada aqui é cotação oficial nem promessa de preço.
 
-## 1. O que o Tamakoshi mede de verdade
+## 1. O que o Kodama mede de verdade
 
 A medição fica em `<casa-do-tenant>/state/usage.jsonl` (append-only) e é
 exposta por `GET /api/usage` e `GET /api/usage/report` (JSON ou `?format=csv`).
@@ -67,7 +67,7 @@ volumes observados:
 - rede: chamadas do provedor de LLM (BYOK) ou tráfego do proxy TLS/túnel.
 
 Esses valores dependem do ambiente e não são inventados aqui; meça com as
-ferramentas pós-execução do ambiente onde o Tamakoshi roda.
+ferramentas pós-execução do ambiente onde o Kodama roda.
 
 ## 3. BYOK por cliente (sem segredo em log/repo)
 
@@ -77,7 +77,7 @@ Cada tenant pode ter seu próprio provedor/chave no JSON de tenants:
 {
   "tenants": {
     "acme": {
-      "api_key_env": "ACME_TAMAKOSHI_KEY",
+      "api_key_env": "ACME_KODAMA_KEY",
       "brain": {"type": "opencode"},
       "byok": {
         "provider": "openai",

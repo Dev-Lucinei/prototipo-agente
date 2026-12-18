@@ -6,10 +6,10 @@
    `enforce_bind_policy` recusa qualquer host não-loopback (`0.0.0.0`, `::`,
    IP externo) por padrão com `SecurityError`.
 2. **Bind externo só com opt-in EXPLÍCITO + auth multi-tenant:** é preciso
-   `TAMAKOSHI_ALLOW_NON_LOOPBACK=1` (ou `--allow-non-loopback`) **e**
-   `TAMAKOSHI_TENANTS_FILE` carregado com chaves por tenant. Sem auth, bind
+   `KODAMA_ALLOW_NON_LOOPBACK=1` (ou `--allow-non-loopback`) **e**
+   `KODAMA_TENANTS_FILE` carregado com chaves por tenant. Sem auth, bind
    externo é sempre recusado.
-3. **Exposição pública recomendada:** manter o Tamakoshi em loopback (ou na
+3. **Exposição pública recomendada:** manter o Kodama em loopback (ou na
    rede interna do container, com porta publicada só em `127.0.0.1:8765`) e
    colocar na frente:
    - **reverse proxy TLS** (Caddy/nginx) terminando HTTPS e encaminhando para
@@ -44,7 +44,7 @@ Headers de proxy são ignorados para decisão de acesso.
 - Headers de resposta: `Cache-Control: no-store` e
   `X-Content-Type-Options: nosniff`.
 - Log padrão de request é silenciado (não registra headers/chaves).
-- `/api/health` é público e retorna somente `{"ok": true, "service": "tamakoshi"}`.
+- `/api/health` é público e retorna somente `{"ok": true, "service": "kodama"}`.
 - Todos os endpoints `/api/*` restantes exigem API key válida; sem key ou key
   errada retornam o mesmo `401 unauthorized` genérico (sem revelar se o tenant
   existe) e não provisionam/alteram workspace.

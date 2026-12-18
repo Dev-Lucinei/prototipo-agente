@@ -14,7 +14,7 @@ from prototype_agent.policy import ActionClass, PolicyGate, evaluate_action
 
 
 def make_home(root: Path) -> Path:
-    (root / "IDENTITY.md").write_text("# Identidade\n\n- **Nome:** Tamakoshi\n", encoding="utf-8")
+    (root / "IDENTITY.md").write_text("# Identidade\n\n- **Nome:** Kodama\n", encoding="utf-8")
     (root / "AGENTS.md").write_text("# Protocolos\n\nRegra um.\n", encoding="utf-8")
     (root / "MEMORY.md").write_text("# Memória\n\n- fato guardado\n", encoding="utf-8")
     return root

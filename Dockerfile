@@ -3,10 +3,10 @@ FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    TAMAKOSHI_HOME=/data
+    KODAMA_HOME=/data
 
-RUN groupadd --system tamakoshi \
-    && useradd --system --gid tamakoshi --home-dir /data --shell /usr/sbin/nologin tamakoshi
+RUN groupadd --system kodama \
+    && useradd --system --gid kodama --home-dir /data --shell /usr/sbin/nologin kodama
 
 WORKDIR /app
 COPY prototype_agent/ ./prototype_agent/
@@ -14,9 +14,9 @@ COPY scripts/ ./scripts/
 COPY home/ /app/home/
 COPY run.py ./
 
-RUN mkdir -p /data && chown -R tamakoshi:tamakoshi /data /app
+RUN mkdir -p /data && chown -R kodama:kodama /data /app
 
-USER tamakoshi
+USER kodama
 EXPOSE 8765
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \

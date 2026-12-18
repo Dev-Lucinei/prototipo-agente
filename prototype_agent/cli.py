@@ -30,7 +30,7 @@ def _cmd_hash_key() -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    default_home = os.environ.get("TAMAKOSHI_HOME", str(DEFAULT_HOME))
+    default_home = os.environ.get("KODAMA_HOME", str(DEFAULT_HOME))
     parser = argparse.ArgumentParser(description="Protótipo de agente pessoal (cérebro: OpenCode)")
     parser.add_argument("--home", default=default_home, help="casa do agente")
     parser.add_argument("--brain", choices=["opencode", "mock"], default="opencode",
@@ -50,7 +50,7 @@ def main(argv: list[str] | None = None) -> int:
     serve_parser.add_argument("--host", default="127.0.0.1")
     serve_parser.add_argument("--port", type=int, default=8765)
     serve_parser.add_argument("--tenants-file", default=None,
-                              help="JSON de tenants (padrão: env TAMAKOSHI_TENANTS_FILE)")
+                              help="JSON de tenants (padrão: env KODAMA_TENANTS_FILE)")
     serve_parser.add_argument("--template-home", default=None,
                               help="template para semear casas de tenant")
     serve_parser.add_argument("--allow-non-loopback", action="store_true",
@@ -90,11 +90,11 @@ def main(argv: list[str] | None = None) -> int:
                          ensure_ascii=False, indent=2))
         return 0
 
-    env_template = os.environ.get("TAMAKOSHI_TEMPLATE_HOME")
+    env_template = os.environ.get("KODAMA_TEMPLATE_HOME")
     if args.command == "tenants":
-        tenants_file = args.tenants_file or os.environ.get("TAMAKOSHI_TENANTS_FILE")
+        tenants_file = args.tenants_file or os.environ.get("KODAMA_TENANTS_FILE")
         if not tenants_file:
-            print("erro: defina --tenants-file ou TAMAKOSHI_TENANTS_FILE", file=sys.stderr)
+            print("erro: defina --tenants-file ou KODAMA_TENANTS_FILE", file=sys.stderr)
             return 2
         try:
             tm = TenantManager.from_file(home, tenants_file, environ=os.environ)
@@ -104,7 +104,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"tenants": tm.describe_tenants()}, ensure_ascii=False, indent=2))
         return 0
     if args.command == "serve":
-        tenants_file = args.tenants_file or os.environ.get("TAMAKOSHI_TENANTS_FILE")
+        tenants_file = args.tenants_file or os.environ.get("KODAMA_TENANTS_FILE")
         if tenants_file:
             template_home = args.template_home or env_template
             brain_factory = (lambda cfg, root: MockBrain()) if args.brain == "mock" else None
@@ -114,7 +114,7 @@ def main(argv: list[str] | None = None) -> int:
             except TenantConfigError as exc:
                 print(f"erro de configuração: {exc}", file=sys.stderr)
                 return 2
-            allow = args.allow_non_loopback or os.environ.get("TAMAKOSHI_ALLOW_NON_LOOPBACK") == "1"
+            allow = args.allow_non_loopback or os.environ.get("KODAMA_ALLOW_NON_LOOPBACK") == "1"
             try:
                 serve(daemon=None, host=args.host, port=args.port, tenant_manager=tm,
                       allow_non_loopback=allow)

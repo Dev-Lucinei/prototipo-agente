@@ -1,20 +1,20 @@
 # API HTTP
 
 Base local: `http://127.0.0.1:8765`. Em modo single-tenant (sem
-`TAMAKOSHI_TENANTS_FILE`) não há auth; em modo multi-tenant todos os endpoints
+`KODAMA_TENANTS_FILE`) não há auth; em modo multi-tenant todos os endpoints
 `/api/*` (exceto `/api/health`) exigem a chave do tenant:
 
 ```bash
-curl -H "Authorization: Bearer $TAMAKOSHI_DEMO_KEY" http://127.0.0.1:8765/api/status
+curl -H "Authorization: Bearer $KODAMA_DEMO_KEY" http://127.0.0.1:8765/api/status
 # ou
-curl -H "X-API-Key: $TAMAKOSHI_DEMO_KEY" http://127.0.0.1:8765/api/status
+curl -H "X-API-Key: $KODAMA_DEMO_KEY" http://127.0.0.1:8765/api/status
 ```
 
 ## Endpoints
 
 | Método | Rota | Auth | Descrição |
 |---|---|---|---|
-| GET | `/api/health` | não | liveness: `{"ok":true,"service":"tamakoshi"}` |
+| GET | `/api/health` | não | liveness: `{"ok":true,"service":"kodama"}` |
 | GET | `/api/status` | sim | estado do agente/tenant (`agent`, `brain`, `tenant`, `home`, `tool_mode`, `tools`) |
 | GET | `/api/whoami` | sim | identidade do tenant autenticado (`tenant`, `brain`, `tool_mode`) |
 | GET | `/api/tools` | sim | lista de ferramentas registradas, classes e schemas |

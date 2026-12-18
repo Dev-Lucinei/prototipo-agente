@@ -89,14 +89,14 @@ class RunCommandTests(unittest.TestCase):
             reg = build_default_registry()
             ctx = ToolContext(workspace_root=ws)
             # Set a secret in process env to ensure it is not leaked to child
-            os.environ["TAMAKOSHI_TEST_SECRET"] = "super-secret"
+            os.environ["KODAMA_TEST_SECRET"] = "super-secret"
             try:
                 r = reg.call("run_command", {"argv": ["env"]}, ctx)
             finally:
-                del os.environ["TAMAKOSHI_TEST_SECRET"]
+                del os.environ["KODAMA_TEST_SECRET"]
             self.assertTrue(r["ok"])
             self.assertNotIn("super-secret", r["data"]["stdout"])
-            self.assertNotIn("TAMAKOSHI_TEST_SECRET=super-secret", r["data"]["stdout"])
+            self.assertNotIn("KODAMA_TEST_SECRET=super-secret", r["data"]["stdout"])
 
 
 class RunShellTests(unittest.TestCase):

@@ -6,11 +6,11 @@
 > `docs/CUSTOS.md`; benchmark em `docs/BENCHMARK.md`.
 >
 > Instalação local em um comando (Python 3.11+, stdlib):
-> `bash scripts/install.sh --dir "$HOME/tamakoshi"`.
+> `bash scripts/install.sh --dir "$HOME/kodama"`.
 > Demo real multi-tenant/cotas/auditoria: `python3 scripts/demo_multi_tenant.py`.
 
 Protótipo inicial construído a partir da investigação da arquitetura de um
-agente pessoal hatch/Muse (Tamakoshi). A divisão é a mesma encontrada lá:
+agente pessoal hatch/Muse (Kodama). A divisão é a mesma encontrada lá:
 
 - **Cérebro: OpenCode.** Quem pensa e executa o loop de agente é o OpenCode,
   chamado de forma não interativa com `opencode run --format json`.
@@ -192,7 +192,7 @@ Operação por cliente (`docs/API.md`, `docs/SEGURANCA.md`, `docs/CUSTOS.md`):
 ```bash
 cp deploy/tenants.example.json deploy/tenants.json   # edite sem segredo literal
 # chaves via api_key_env/api_key_sha256; byok.provider + byok.api_key_env
-TAMAKOSHI_HOME=/tmp/tamakoshi TAMAKOSHI_TENANTS_FILE=deploy/tenants.json \
+KODAMA_HOME=/tmp/kodama KODAMA_TENANTS_FILE=deploy/tenants.json \
   python3 run.py serve --host 127.0.0.1 --port 8765
 # requests autenticados:
 #   Authorization: Bearer <chave>  ou  X-API-Key: <chave>

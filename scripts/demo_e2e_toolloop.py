@@ -22,7 +22,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         home = Path(tmp) / 'home'
         home.mkdir()
-        (home/'IDENTITY.md').write_text('# Identidade\n\n- **Nome:** Tamakoshi\n', encoding='utf-8')
+        (home/'IDENTITY.md').write_text('# Identidade\n\n- **Nome:** Kodama\n', encoding='utf-8')
         (home/'AGENTS.md').write_text('# AGENTS\n', encoding='utf-8')
         (home/'MEMORY.md').write_text('# Memória\n', encoding='utf-8')
         ws = home / 'workspace'

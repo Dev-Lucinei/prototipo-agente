@@ -1,29 +1,29 @@
 #!/usr/bin/env bash
-# Instalação do Tamakoshi em um diretório isolado (sem root, sem pip, stdlib only).
+# Instalação do Kodama em um diretório isolado (sem root, sem pip, stdlib only).
 #
 # Uso local (a partir do checkout):
-#   bash scripts/install.sh --dir "$HOME/tamakoshi"
+#   bash scripts/install.sh --dir "$HOME/kodama"
 #
 # Uso remoto (depois de publicar o repositório privado no GitHub):
-#   curl -fsSL https://raw.githubusercontent.com/SEU_USUARIO/tamakoshi/main/scripts/install.sh \
-#     | TAMAKOSHI_TARBALL_URL=https://github.com/SEU_USUARIO/tamakoshi/archive/refs/heads/main.tar.gz \
-#       bash -s -- --dir "$HOME/tamakoshi"
+#   curl -fsSL https://raw.githubusercontent.com/SEU_USUARIO/kodama/main/scripts/install.sh \
+#     | KODAMA_TARBALL_URL=https://github.com/SEU_USUARIO/kodama/archive/refs/heads/main.tar.gz \
+#       bash -s -- --dir "$HOME/kodama"
 set -euo pipefail
 
-TARGET="${TAMAKOSHI_INSTALL_DIR:-$HOME/.tamakoshi}"
-SOURCE="${TAMAKOSHI_SOURCE:-}"
+TARGET="${KODAMA_INSTALL_DIR:-$HOME/.kodama}"
+SOURCE="${KODAMA_SOURCE:-}"
 
 usage() {
   cat <<'EOF'
-Instala o Tamakoshi em um diretório isolado.
+Instala o Kodama em um diretório isolado.
 
 Opções:
-  --dir <diretório>     destino da instalação (padrão: ~/.tamakoshi)
-  --source <diretório>  checkout local do projeto (ou use TAMAKOSHI_SOURCE)
+  --dir <diretório>     destino da instalação (padrão: ~/.kodama)
+  --source <diretório>  checkout local do projeto (ou use KODAMA_SOURCE)
   -h, --help            mostra esta ajuda
 
 Variáveis:
-  TAMAKOSHI_TARBALL_URL  URL .tar.gz do projeto quando o script é executado
+  KODAMA_TARBALL_URL  URL .tar.gz do projeto quando o script é executado
                          via curl (sem checkout local)
 EOF
 }
@@ -61,21 +61,21 @@ if [ -z "$SOURCE" ]; then
   SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)"
   if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/../run.py" ]; then
     SOURCE="$(cd "$SCRIPT_DIR/.." && pwd)"
-  elif [ -n "${TAMAKOSHI_TARBALL_URL:-}" ]; then
+  elif [ -n "${KODAMA_TARBALL_URL:-}" ]; then
     TMP_DOWNLOAD="$(mktemp -d)"
-    echo "Baixando $TAMAKOSHI_TARBALL_URL ..."
-    curl -fsSL "$TAMAKOSHI_TARBALL_URL" -o "$TMP_DOWNLOAD/project.tar.gz"
+    echo "Baixando $KODAMA_TARBALL_URL ..."
+    curl -fsSL "$KODAMA_TARBALL_URL" -o "$TMP_DOWNLOAD/project.tar.gz"
     tar -xzf "$TMP_DOWNLOAD/project.tar.gz" -C "$TMP_DOWNLOAD"
     SOURCE="$(find "$TMP_DOWNLOAD" -maxdepth 2 -type f -name run.py -printf '%h\n' | head -n 1)"
   else
-    echo "erro: não encontrei o checkout local. Rode a partir do repositório ou defina --source/TAMAKOSHI_TARBALL_URL." >&2
+    echo "erro: não encontrei o checkout local. Rode a partir do repositório ou defina --source/KODAMA_TARBALL_URL." >&2
     exit 1
   fi
 fi
 
 SOURCE="$(cd "$SOURCE" && pwd)"
 if [ ! -f "$SOURCE/run.py" ] || [ ! -d "$SOURCE/prototype_agent" ]; then
-  echo "erro: --source não parece ser o projeto Tamakoshi: $SOURCE" >&2
+  echo "erro: --source não parece ser o projeto Kodama: $SOURCE" >&2
   exit 1
 fi
 
@@ -88,20 +88,20 @@ tar -C "$SOURCE" \
   --exclude='home/memory' \
   -cf - prototype_agent run.py scripts home | tar -C "$TARGET/app" -xf -
 
-cat > "$TARGET/bin/tamakoshi" <<EOF
+cat > "$TARGET/bin/kodama" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-exec python3 "$TARGET/app/run.py" --home "\${TAMAKOSHI_HOME:-$TARGET/home}" "\$@"
+exec python3 "$TARGET/app/run.py" --home "\${KODAMA_HOME:-$TARGET/home}" "\$@"
 EOF
-chmod +x "$TARGET/bin/tamakoshi"
+chmod +x "$TARGET/bin/kodama"
 
 # Inicializa a casa do agente a partir do template (idempotente, não sobrescreve).
 python3 "$TARGET/app/run.py" --home "$TARGET/home" init --template "$TARGET/app/home" >/dev/null
 
 # Verificação real de instalação (offline, cérebro mock só para checagem).
-"$TARGET/bin/tamakoshi" --brain mock status >/dev/null
+"$TARGET/bin/kodama" --brain mock status >/dev/null
 
 echo "Instalação OK: $TARGET"
-echo "Binário: $TARGET/bin/tamakoshi"
+echo "Binário: $TARGET/bin/kodama"
 echo "Home:    $TARGET/home"
 echo "Adicione ao PATH se quiser: export PATH=\"$TARGET/bin:\$PATH\""

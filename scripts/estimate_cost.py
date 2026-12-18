@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Estimativa de custo de tokens usando preços fornecidos pelo operador.
 
-O Tamakoshi NÃO embute preço de provedor: este script apenas aplica a fórmula
+O Kodama NÃO embute preço de provedor: este script apenas aplica a fórmula
 `tokens_in/1e6 * preco_in + tokens_out/1e6 * preco_out` aos números que você
 passar. A saída é explicitamente uma estimativa, não uma fatura oficial.
 """

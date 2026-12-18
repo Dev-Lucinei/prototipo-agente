@@ -741,11 +741,11 @@ def enforce_bind_policy(host: str, *, allow_non_loopback: bool = False,
         raise SecurityError(
             f"bind não-loopback recusado para {host!r}: padrão é 127.0.0.1. "
             "Use reverse proxy TLS/túnel ou libere explicitamente com "
-            "TAMAKOSHI_ALLOW_NON_LOOPBACK=1.")
+            "KODAMA_ALLOW_NON_LOOPBACK=1.")
     if not auth_enabled:
         raise SecurityError(
             "bind não-loopback exige autenticação por tenant habilitada "
-            "(configure TAMAKOSHI_TENANTS_FILE); sem auth não exponha a rede.")
+            "(configure KODAMA_TENANTS_FILE); sem auth não exponha a rede.")
 
 
 class _BodyError(Exception):
@@ -826,7 +826,7 @@ def make_server(daemon: AgentDaemon | None = None, host: str = "127.0.0.1",
                     {"ok": False, "error_code": "unauthorized",
                      "message": "autenticação obrigatória: envie Authorization: Bearer <api_key> ou X-API-Key",
                      "details": {}},
-                    headers={"WWW-Authenticate": 'Bearer realm="tamakoshi"'})
+                    headers={"WWW-Authenticate": 'Bearer realm="kodama"'})
                 return None
             try:
                 active = tm.get_daemon(tenant_id)
@@ -841,7 +841,7 @@ def make_server(daemon: AgentDaemon | None = None, host: str = "127.0.0.1",
             url = urlsplit(self.path)
             path = url.path
             if path == "/api/health":
-                self._send_json(200, {"ok": True, "service": "tamakoshi"})
+                self._send_json(200, {"ok": True, "service": "kodama"})
                 return
             resolved = self._auth_daemon()
             if resolved is None:

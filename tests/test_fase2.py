@@ -72,7 +72,7 @@ class Phase2Tests(unittest.TestCase):
             fake = make_fake(Path(tmp))
             brain = OpenCodeBrain(Path(tmp), binary=str(fake))
             with self.assertRaisesRegex(BrainUnavailable, "sem autenticação"):
-                brain.complete("ctx", [{"role": "user", "content": "oi"}], "Tamakoshi")
+                brain.complete("ctx", [{"role": "user", "content": "oi"}], "Kodama")
 
     def test_doctor_reports_binary_version_free_models_and_auth(self):
         with tempfile.TemporaryDirectory() as tmp:

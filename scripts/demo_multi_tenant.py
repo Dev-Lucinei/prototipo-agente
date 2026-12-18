@@ -38,7 +38,7 @@ TENANTS = {
 
 def seed_template(root: Path) -> Path:
     root.mkdir(parents=True, exist_ok=True)
-    (root / "IDENTITY.md").write_text("# Identidade\n\n- **Nome:** Tamakoshi\n", encoding="utf-8")
+    (root / "IDENTITY.md").write_text("# Identidade\n\n- **Nome:** Kodama\n", encoding="utf-8")
     (root / "AGENTS.md").write_text("# Protocolos\n\nRegra de demo.\n", encoding="utf-8")
     (root / "MEMORY.md").write_text("# Memória\n\n- demo\n", encoding="utf-8")
     return root
@@ -69,7 +69,7 @@ def show(label: str, status: int, body: dict) -> None:
 
 
 def main() -> int:
-    with tempfile.TemporaryDirectory(prefix="tamakoshi-demo-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="kodama-demo-") as tmp:
         base = Path(tmp)
         cfg = base / "tenants.json"
         cfg.write_text(json.dumps({"tenants": TENANTS}), encoding="utf-8")

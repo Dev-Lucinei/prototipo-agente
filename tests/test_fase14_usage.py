@@ -30,7 +30,7 @@ print(json.dumps({"type": "text", "sessionID": "ses_usage",
 
 def make_home(root: Path) -> Path:
     root.mkdir(parents=True, exist_ok=True)
-    (root / "IDENTITY.md").write_text("# Identidade\n\n- **Nome:** Tamakoshi\n", encoding="utf-8")
+    (root / "IDENTITY.md").write_text("# Identidade\n\n- **Nome:** Kodama\n", encoding="utf-8")
     return root
 
 
@@ -99,7 +99,7 @@ class UsageDaemonTests(unittest.TestCase):
             fake.chmod(0o755)
             brain = OpenCodeBrain(home, binary=str(fake))
             daemon = AgentDaemon(home, brain=brain)
-            reply = brain.complete("ctx", [{"role": "user", "content": "oi"}], "Tamakoshi")
+            reply = brain.complete("ctx", [{"role": "user", "content": "oi"}], "Kodama")
             self.assertEqual(reply, "resposta")
             rep = daemon.usage.report()
             self.assertTrue(rep["tokens_measured"])

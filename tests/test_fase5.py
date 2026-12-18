@@ -56,7 +56,7 @@ class Phase5Tests(unittest.TestCase):
             answer = brain.complete(
                 "contexto-secreto",
                 [{"role": "user", "content": "mensagem-secreta"}],
-                "Tamakoshi", session_key="sessao-1")
+                "Kodama", session_key="sessao-1")
             self.assertEqual(answer, "respondeu opencode/bom-free")
             entries = read_log(home)
             self.assertEqual([e["outcome"] for e in entries],
@@ -81,7 +81,7 @@ class Phase5Tests(unittest.TestCase):
                 models=["opencode/travado-free"])
             with self.assertRaises(BrainUnavailable):
                 brain.complete("ctx", [{"role": "user", "content": "oi"}],
-                               "Tamakoshi")
+                               "Kodama")
             entries = read_log(home)
             self.assertEqual(len(entries), 1)
             self.assertEqual(entries[0]["outcome"], "timeout")
@@ -93,7 +93,7 @@ class Phase5Tests(unittest.TestCase):
                 home, binary=str(make_fake(home)),
                 models=["opencode/limitado-free", "opencode/bom-free"])
             brain.complete("ctx", [{"role": "user", "content": "oi"}],
-                           "Tamakoshi")
+                           "Kodama")
             summary = brain.audit_summary()
             self.assertEqual(summary["attempts"], 2)
             self.assertEqual(summary["by_outcome"],

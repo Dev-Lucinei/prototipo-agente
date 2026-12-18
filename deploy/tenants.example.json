@@ -1,7 +1,7 @@
 {
   "tenants": {
     "demo": {
-      "api_key_env": "TAMAKOSHI_DEMO_KEY",
+      "api_key_env": "KODAMA_DEMO_KEY",
       "quotas": {
         "tool_calls_per_day": 200,
         "chat_requests_per_day": 100,
@@ -14,7 +14,7 @@
       },
       "byok": {
         "provider": "openrouter",
-        "api_key_env": "TAMAKOSHI_DEMO_BYOK_KEY",
+        "api_key_env": "KODAMA_DEMO_BYOK_KEY",
         "model": "openrouter/exemplo-modelo"
       }
     }
