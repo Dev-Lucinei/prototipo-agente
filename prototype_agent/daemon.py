@@ -6,11 +6,13 @@ sessões, oferece canais (CLI/HTTP) e roda heartbeat/agendamentos.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import threading
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 from .core import AgentHome, MemoryStore, Session, cleanup_sessions, utcnow
 from .delegation import OpenCodeDelegationClient
@@ -40,7 +42,9 @@ const d=await r.json();log.textContent+='Agente: '+(d.reply||d.error)+'\\n';};
 
 class AgentDaemon:
     def __init__(self, home_root: str | Path, brain=None, allow_shell: bool = False,
-                 tool_mode: str | ToolMode = DEFAULT_TOOL_MODE) -> None:
+                 tool_mode: str | ToolMode = DEFAULT_TOOL_MODE, *,
+                 tenant_id: str = "default") -> None:
+        self.tenant_id = tenant_id
         self.home = AgentHome(Path(home_root))
         self.memory = MemoryStore(self.home)
         self.brain = brain or OpenCodeBrain(self.home.root)
@@ -66,6 +70,7 @@ class AgentDaemon:
         return {
             "agent": self.home.identity_name(),
             "brain": self.brain.name,
+            "tenant": self.tenant_id,
             "home": str(self.home.root),
             "sessions_loaded": sorted(self._sessions),
             "shell_enabled": self.executor.enabled,
@@ -634,106 +639,252 @@ class AgentDaemon:
         self._stop.set()
 
 
-def make_server(daemon: AgentDaemon, host: str = "127.0.0.1",
-                port: int = 8765) -> ThreadingHTTPServer:
+class SecurityError(RuntimeError):
+    """Violação de política de exposição/bind (falha fechada)."""
+
+
+def is_loopback_host(host: str) -> bool:
+    host = (host or "").strip().strip("[]")
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def enforce_bind_policy(host: str, *, allow_non_loopback: bool = False,
+                        auth_enabled: bool = False) -> None:
+    """Padrão loopback; bind externo exige opt-in explícito E auth multi-tenant."""
+    if is_loopback_host(host):
+        return
+    if not allow_non_loopback:
+        raise SecurityError(
+            f"bind não-loopback recusado para {host!r}: padrão é 127.0.0.1. "
+            "Use reverse proxy TLS/túnel ou libere explicitamente com "
+            "TAMAKOSHI_ALLOW_NON_LOOPBACK=1.")
+    if not auth_enabled:
+        raise SecurityError(
+            "bind não-loopback exige autenticação por tenant habilitada "
+            "(configure TAMAKOSHI_TENANTS_FILE); sem auth não exponha a rede.")
+
+
+class _BodyError(Exception):
+    def __init__(self, status: int, code: str, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+
+
+def make_server(daemon: AgentDaemon | None = None, host: str = "127.0.0.1",
+                port: int = 8765, *, tenant_manager=None,
+                allow_non_loopback: bool = False,
+                max_body_bytes: int = 1024 * 1024) -> ThreadingHTTPServer:
+    if daemon is None and tenant_manager is None:
+        raise ValueError("make_server exige daemon ou tenant_manager")
+    enforce_bind_policy(host, allow_non_loopback=allow_non_loopback,
+                        auth_enabled=tenant_manager is not None)
+
     class Handler(BaseHTTPRequestHandler):
-        def log_message(self, *args) -> None:  # silencia log padrão
+        def log_message(self, *args) -> None:  # silencia log padrão (sem headers/chaves)
             pass
 
-        def _send(self, code: int, body: bytes, content_type: str) -> None:
+        def _send(self, code: int, body: bytes, content_type: str,
+                  headers: dict[str, str] | None = None) -> None:
             self.send_response(code)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")
+            for key, value in (headers or {}).items():
+                self.send_header(key, value)
             self.end_headers()
             self.wfile.write(body)
 
+        def _send_json(self, code: int, payload: dict,
+                       headers: dict[str, str] | None = None) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self._send(code, body, "application/json; charset=utf-8", headers=headers)
+
+        def _read_json(self) -> dict:
+            raw_len = self.headers.get("Content-Length", "0")
+            try:
+                length = int(raw_len or 0)
+            except ValueError:
+                raise _BodyError(400, "invalid_content_length", "Content-Length inválido")
+            if length < 0:
+                raise _BodyError(400, "invalid_content_length", "Content-Length inválido")
+            if length > int(self.server.max_body_bytes):  # type: ignore[attr-defined]
+                raise _BodyError(413, "payload_too_large",
+                                 "corpo da requisição excede o limite permitido")
+            raw = self.rfile.read(length) if length else b"{}"
+            try:
+                payload = json.loads(raw or b"{}")
+            except Exception:
+                raise _BodyError(400, "invalid_json", "JSON inválido")
+            if not isinstance(payload, dict):
+                raise _BodyError(400, "invalid_json", "JSON deve ser um objeto")
+            return payload
+
+        def _auth_daemon(self):
+            tm = getattr(self.server, "tenant_manager", None)
+            fallback = getattr(self.server, "daemon", None)
+            if tm is None:
+                return fallback, None
+            auth = self.headers.get("Authorization")
+            key = None
+            if auth is not None:
+                parts = auth.strip().split(None, 1)
+                if len(parts) == 2 and parts[0].lower() == "bearer":
+                    key = parts[1].strip()
+            else:
+                key = self.headers.get("X-API-Key")
+            tenant_id = tm.authenticate(key)
+            if not tenant_id:
+                self._send_json(
+                    401,
+                    {"ok": False, "error_code": "unauthorized",
+                     "message": "autenticação obrigatória: envie Authorization: Bearer <api_key> ou X-API-Key",
+                     "details": {}},
+                    headers={"WWW-Authenticate": 'Bearer realm="tamakoshi"'})
+                return None
+            try:
+                active = tm.get_daemon(tenant_id)
+            except Exception:
+                self._send_json(503, {"ok": False, "error_code": "tenant_unavailable",
+                                      "message": "tenant indisponível no momento",
+                                      "details": {"tenant": tenant_id}})
+                return None
+            return active, tenant_id
+
         def do_GET(self) -> None:
-            if self.path == "/api/health":
-                body = json.dumps({"ok": True, "service": "tamakoshi"}).encode()
-                self._send(200, body, "application/json; charset=utf-8")
-            elif self.path == "/api/status":
-                body = json.dumps(daemon.status(), ensure_ascii=False).encode()
-                self._send(200, body, "application/json; charset=utf-8")
-            elif self.path == "/api/tools":
+            url = urlsplit(self.path)
+            path = url.path
+            if path == "/api/health":
+                self._send_json(200, {"ok": True, "service": "tamakoshi"})
+                return
+            resolved = self._auth_daemon()
+            if resolved is None:
+                return
+            active, tenant_id = resolved
+            if path == "/api/status":
+                self._send_json(200, active.status())
+            elif path == "/api/whoami":
+                self._send_json(200, {"ok": True, "data": {
+                    "tenant": tenant_id or active.tenant_id,
+                    "brain": active.brain.name,
+                    "tool_mode": active.tool_mode.value if hasattr(active.tool_mode, "value") else str(active.tool_mode),
+                }})
+            elif path == "/api/tools":
                 tools = []
-                for s in daemon.tool_registry.list_specs():
+                for s in active.tool_registry.list_specs():
                     tools.append({
                         "name": s.name,
                         "description": s.description,
                         "action_class": s.action_class,
                         "input_schema": s.schema,
                     })
-                body = json.dumps({"ok": True, "data": {"tools": tools, "mode": str(daemon.tool_mode.value if hasattr(daemon.tool_mode,'value') else daemon.tool_mode)}}, ensure_ascii=False).encode()
-                self._send(200, body, "application/json; charset=utf-8")
-            elif self.path == "/api/approvals":
-                body = json.dumps({"ok": True, "data": {"pending": daemon.pending_approvals()}}, ensure_ascii=False).encode()
-                self._send(200, body, "application/json; charset=utf-8")
+                mode_value = active.tool_mode.value if hasattr(active.tool_mode, "value") else str(active.tool_mode)
+                self._send_json(200, {"ok": True, "data": {"tools": tools, "mode": mode_value}})
+            elif path == "/api/approvals":
+                self._send_json(200, {"ok": True, "data": {"pending": active.pending_approvals()}})
+            elif path == "/api/audit/export":
+                qs = parse_qs(url.query)
+                fmt = (qs.get("format") or ["jsonl"])[0].lower()
+                tid = tenant_id or active.tenant_id
+                if fmt == "json":
+                    self._send_json(200, {"ok": True, "data": {
+                        "tenant": tid,
+                        "events": active.event_log.iter_events(),
+                        "chain": active.event_log.verify_chain(),
+                    }})
+                    return
+                raw = active.event_log.export_jsonl().encode("utf-8")
+                self._send(200, raw, "application/x-ndjson; charset=utf-8",
+                           headers={"Content-Disposition": f'attachment; filename="audit-{tid}.jsonl"'})
+            elif path == "/api/audit/verify":
+                self._send_json(200, {"ok": True, "data": active.event_log.verify_chain()})
             else:
                 self._send(200, UI.encode(), "text/html; charset=utf-8")
 
         def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", 0))
-            raw = self.rfile.read(length) or b"{}"
+            path = urlsplit(self.path).path
+            resolved = self._auth_daemon()
+            if resolved is None:
+                return
+            active, _tenant_id = resolved
             try:
-                payload = json.loads(raw)
-            except Exception:
-                self._send(400, json.dumps({"ok": False, "error_code": "invalid_json", "message": "JSON inválido", "details": {}}, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+                payload = self._read_json()
+            except _BodyError as exc:
+                self._send_json(exc.status, {
+                    "ok": False, "error_code": exc.code,
+                    "message": exc.message, "details": {}})
                 return
 
-            if self.path == "/api/chat":
+            if path == "/api/chat":
                 try:
-                    reply = daemon.chat(str(payload.get("message", "")),
+                    reply = active.chat(str(payload.get("message", "")),
                                         str(payload.get("session_id", "default")))
-                    body = json.dumps({"reply": reply}, ensure_ascii=False).encode()
-                    self._send(200, body, "application/json; charset=utf-8")
-                except Exception as exc:  # resposta de erro simples para o protótipo
-                    body = json.dumps({"error": str(exc)}, ensure_ascii=False).encode()
-                    self._send(500, body, "application/json; charset=utf-8")
+                    self._send_json(200, {"reply": reply})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error_code": "internal_error",
+                                          "message": str(exc), "details": {}})
                 return
 
-            if self.path == "/api/tools/call":
+            if path == "/api/tools/call":
                 try:
                     name = str(payload.get("name") or payload.get("tool") or "")
                     args = payload.get("args") or {}
                     session_id = str(payload.get("session_id", "default"))
                     approved_id = payload.get("approved_id")
                     if not name:
-                        result = {"ok": False, "error_code": "invalid_args", "message": "campo 'name' é obrigatório", "details": {}}
+                        result = {"ok": False, "error_code": "invalid_args",
+                                  "message": "campo 'name' é obrigatório", "details": {}}
                     else:
-                        result = daemon.call_tool(name, args if isinstance(args, dict) else None, session_id=session_id, approved_id=approved_id)
-                    body = json.dumps(result, ensure_ascii=False).encode()
-                    # 200 for policy/validation outcomes (contract ok/error_code); 500 only for unexpected server failure
-                    self._send(200, body, "application/json; charset=utf-8")
+                        result = active.call_tool(name, args if isinstance(args, dict) else None,
+                                                  session_id=session_id, approved_id=approved_id)
+                    self._send_json(200, result)
                 except Exception as exc:
-                    body = json.dumps({"ok": False, "error_code": "internal_error", "message": str(exc), "details": {}}, ensure_ascii=False).encode()
-                    self._send(500, body, "application/json; charset=utf-8")
+                    self._send_json(500, {"ok": False, "error_code": "internal_error",
+                                          "message": str(exc), "details": {}})
                 return
 
-            if self.path == "/api/approvals/approve":
+            if path == "/api/approvals/approve":
                 approval_id = str(payload.get("approval_id") or "")
                 if not approval_id:
-                    self._send(400, json.dumps({"ok": False, "error_code": "invalid_args", "message": "approval_id é obrigatório", "details": {}}, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+                    self._send_json(400, {"ok": False, "error_code": "invalid_args",
+                                          "message": "approval_id é obrigatório", "details": {}})
                     return
-                result = daemon.approve(approval_id)
-                body = json.dumps({"ok": bool(result.get("approved")), "data": result}, ensure_ascii=False).encode()
-                self._send(200, body, "application/json; charset=utf-8")
+                result = active.approve(approval_id)
+                self._send_json(200, {"ok": bool(result.get("approved")), "data": result})
                 return
 
-            self._send(404, json.dumps({"ok": False, "error_code": "not_found", "message": "not found", "details": {"path": self.path}}, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+            self._send_json(404, {"ok": False, "error_code": "not_found",
+                                  "message": "not found", "details": {"path": path}})
 
-    return ThreadingHTTPServer((host, port), Handler)
+    server = ThreadingHTTPServer((host, port), Handler)
+    server.daemon = daemon  # type: ignore[attr-defined]
+    server.tenant_manager = tenant_manager  # type: ignore[attr-defined]
+    server.max_body_bytes = int(max_body_bytes)  # type: ignore[attr-defined]
+    return server
 
 
-def serve(daemon: AgentDaemon, host: str = "127.0.0.1", port: int = 8765) -> None:
-    daemon.start_heartbeat()
-    server = make_server(daemon, host=host, port=port)
-    print(f"Agente em http://{host}:{port}  (cérebro: {daemon.brain.name})")
+def serve(daemon: AgentDaemon | None = None, host: str = "127.0.0.1", port: int = 8765,
+          *, tenant_manager=None, allow_non_loopback: bool = False) -> None:
+    if daemon is not None:
+        daemon.start_heartbeat()
+    server = make_server(daemon, host=host, port=port, tenant_manager=tenant_manager,
+                         allow_non_loopback=allow_non_loopback)
+    brain_name = daemon.brain.name if daemon is not None else f"multi-tenant ({len(tenant_manager.tenants)} tenants)"
+    print(f"Agente em http://{host}:{port}  (cérebro: {brain_name})")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        daemon.stop()
+        if daemon is not None:
+            daemon.stop()
         server.server_close()
 
 
