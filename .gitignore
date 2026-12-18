@@ -1,5 +1,8 @@
 __pycache__/
 *.pyc
+.venv/
+.coverage
+htmlcov/
 .env
 deploy/tenants.json
 home/state/
