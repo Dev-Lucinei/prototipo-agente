@@ -9,6 +9,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import threading
+import time
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -22,6 +23,7 @@ from .model import BrainUnavailable, MockBrain, OpenCodeBrain
 from .policy import PolicyGate, evaluate_action, DEFAULT_TOOL_MODE, ToolMode
 from .tool_loop import ToolLoop, ToolLoopConfig, _args_summary
 from .tools import ToolContext, build_default_registry
+from .usage import UsageStore
 
 UI = """<!doctype html><html lang="pt-BR"><meta charset="utf-8">
 <title>Protótipo de agente</title>
@@ -43,7 +45,7 @@ const d=await r.json();log.textContent+='Agente: '+(d.reply||d.error)+'\\n';};
 class AgentDaemon:
     def __init__(self, home_root: str | Path, brain=None, allow_shell: bool = False,
                  tool_mode: str | ToolMode = DEFAULT_TOOL_MODE, *,
-                 tenant_id: str = "default") -> None:
+                 tenant_id: str = "default", usage_store: UsageStore | None = None) -> None:
         self.tenant_id = tenant_id
         self.home = AgentHome(Path(home_root))
         self.memory = MemoryStore(self.home)
@@ -51,8 +53,11 @@ class AgentDaemon:
         self.executor = Executor(self.home.root / "workspace", enabled=allow_shell)
         self.policy = PolicyGate()
         self.event_log = EventLog(self.home.root / "state" / "events.jsonl")
+        self.usage = usage_store or UsageStore(self.home.root / "state" / "usage.jsonl")
         if hasattr(self.brain, "event_log") and self.brain.event_log is None:
             self.brain.event_log = self.event_log
+        if hasattr(self.brain, "usage_recorder") and getattr(self.brain, "usage_recorder", None) is None:
+            self.brain.usage_recorder = lambda event_type, payload: self.usage.record(event_type, **payload)
         self.tool_registry = build_default_registry()
         self.tool_mode = tool_mode
         self._sessions: dict[str, Session] = {}
@@ -215,18 +220,31 @@ class AgentDaemon:
             return evaluate_action("status", approved=approved)
         return evaluate_action("chat", approved=approved)
 
+    def _usage_tool_recorder(self, session_id: str):
+        def record(payload: dict) -> None:
+            self.usage.record("tool_call", session_id=session_id, **payload)
+        return record
+
     def chat(self, message: str, session_id: str = "default", approved_id: str | None = None) -> str:
         message = message.strip()
         if not message:
             return "Mensagem vazia."
-        session = self.session(session_id)
-        session.append("user", message)
+        started = time.monotonic()
+        ok = False
         try:
-            reply = self._dispatch(message, session, approved_id=approved_id)
-        except (BrainUnavailable, CommandDenied) as exc:
-            reply = f"Não consegui concluir: {exc}"
-        session.append("assistant", reply)
-        return reply
+            session = self.session(session_id)
+            session.append("user", message)
+            try:
+                reply = self._dispatch(message, session, approved_id=approved_id)
+            except (BrainUnavailable, CommandDenied) as exc:
+                reply = f"Não consegui concluir: {exc}"
+            session.append("assistant", reply)
+            ok = True
+            return reply
+        finally:
+            self.usage.record("chat_request", session_id=session_id,
+                              duration_ms=int((time.monotonic() - started) * 1000),
+                              ok=ok, endpoint="chat")
 
     def _dispatch(self, message: str, session: Session, approved_id: str | None = None) -> str:
         approved = bool(approved_id and approved_id in self._approved_ids)
@@ -302,6 +320,7 @@ class AgentDaemon:
             approver=self._make_tool_approver(session.session_id),
             event_log=self.event_log,
             system_context=system_context,
+            usage_recorder=self._usage_tool_recorder(session.session_id),
         )
         loop = ToolLoop(registry=self.tool_registry, brain=self.brain, ctx=ctx, config=config)
         result = loop.run(message)
@@ -399,6 +418,21 @@ class AgentDaemon:
 
     def call_tool(self, name: str, args: dict | None = None, *, session_id: str = "default",
                   approved_id: str | None = None) -> dict:
+        started = time.monotonic()
+        result = self._call_tool_impl(name, args, session_id=session_id, approved_id=approved_id)
+        payload = {
+            "tool": name,
+            "ok": bool(result.get("ok")),
+            "duration_ms": int((time.monotonic() - started) * 1000),
+            "session_id": session_id,
+        }
+        if not result.get("ok"):
+            payload["error_code"] = result.get("error_code")
+        self.usage.record("tool_call", **payload)
+        return result
+
+    def _call_tool_impl(self, name: str, args: dict | None = None, *, session_id: str = "default",
+                        approved_id: str | None = None) -> dict:
         """Chama uma ferramenta diretamente com política/aprovação/auditoria.
 
         Retorna envelope ok/data ou ok:false/error_code/message/details.
@@ -561,7 +595,8 @@ class AgentDaemon:
     def run_tool_task(self, task: str, *, mode: str | ToolMode | None = None,
                        approver=None, max_iterations: int = 8,
                        tool_timeout_seconds: int = 30,
-                       cancel_event: threading.Event | None = None) -> dict:
+                       cancel_event: threading.Event | None = None,
+                       session_id: str = "tool_task") -> dict:
         """Executa uma tarefa pelo tool loop (ferramentas + política)."""
         mode = mode or self.tool_mode
         ctx = ToolContext(workspace_root=self.home.root / "workspace")
@@ -569,13 +604,15 @@ class AgentDaemon:
             mode=mode,
             max_iterations=max_iterations,
             tool_timeout_seconds=tool_timeout_seconds,
-            approver=approver or self._make_tool_approver("tool_task"),
+            approver=approver or self._make_tool_approver(session_id),
             event_log=self.event_log,
+            usage_recorder=self._usage_tool_recorder(session_id),
             cancel_event=cancel_event,
         )
         loop = ToolLoop(registry=self.tool_registry, brain=self.brain, ctx=ctx, config=config)
+        started = time.monotonic()
         result = loop.run(task)
-        # evento de resumo (sem conteúdo sensível)
+        duration_ms = int((time.monotonic() - started) * 1000)
         try:
             self.event_log.append("tool_task", {
                 "status": result.status,
@@ -586,6 +623,9 @@ class AgentDaemon:
             })
         except Exception:
             pass
+        self.usage.record("chat_request", session_id=session_id, duration_ms=duration_ms,
+                          ok=result.status == "done", endpoint="tool_task",
+                          status=result.status)
         out = result.as_dict()
         return out
 
@@ -805,6 +845,17 @@ def make_server(daemon: AgentDaemon | None = None, host: str = "127.0.0.1",
                            headers={"Content-Disposition": f'attachment; filename="audit-{tid}.jsonl"'})
             elif path == "/api/audit/verify":
                 self._send_json(200, {"ok": True, "data": active.event_log.verify_chain()})
+            elif path in ("/api/usage", "/api/usage/report"):
+                tid = tenant_id or active.tenant_id
+                qs = parse_qs(url.query)
+                fmt = (qs.get("format") or ["json"])[0].lower()
+                if path == "/api/usage/report" and fmt == "csv":
+                    raw = active.usage.export_csv().encode("utf-8")
+                    self._send(200, raw, "text/csv; charset=utf-8",
+                               headers={"Content-Disposition": f'attachment; filename="usage-{tid}.csv"'})
+                    return
+                report = active.usage.report()
+                self._send_json(200, {"ok": True, "data": {"tenant": tid, **report}})
             else:
                 self._send(200, UI.encode(), "text/html; charset=utf-8")
 

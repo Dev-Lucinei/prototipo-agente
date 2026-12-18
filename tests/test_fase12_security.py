@@ -63,6 +63,8 @@ class AttackScenarioTests(unittest.TestCase):
             ("GET", "/api/approvals", None),
             ("GET", "/api/audit/export", None),
             ("GET", "/api/audit/verify", None),
+            ("GET", "/api/usage", None),
+            ("GET", "/api/usage/report", None),
             ("GET", "/api/whoami", None),
             ("POST", "/api/chat", {"message": "/lembrar invasao"}),
             ("POST", "/api/tools/call", {"name": "write_file",

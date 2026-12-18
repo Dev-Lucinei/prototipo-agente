@@ -24,6 +24,8 @@ curl -H "X-API-Key: $TAMAKOSHI_DEMO_KEY" http://127.0.0.1:8765/api/status
 | POST | `/api/chat` | sim | mensagem no chat/sessão (`message`, `session_id`) |
 | GET | `/api/audit/export` | sim | exporta auditoria do tenant em JSONL (`?format=json` para JSON) |
 | GET | `/api/audit/verify` | sim | verifica hash chain da auditoria do tenant |
+| GET | `/api/usage` | sim | relatório de uso do tenant (ferramentas, requisições, sessões, tokens, tempo) |
+| GET | `/api/usage/report` | sim | mesmo relatório em JSON; `?format=csv` exporta CSV |
 
 Respostas de ferramenta seguem o contrato:
 

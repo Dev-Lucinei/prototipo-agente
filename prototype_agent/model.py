@@ -97,6 +97,64 @@ def parse_opencode_events(stdout: str) -> tuple[str, str | None]:
     return "\n".join(texts).strip(), session_id
 
 
+def _nonneg_int(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)) and value >= 0:
+        return int(value)
+    return None
+
+
+def _usage_from_dict(data):
+    if not isinstance(data, dict):
+        return None
+    tin = _nonneg_int(data.get("input", data.get("input_tokens", data.get("prompt_tokens", data.get("prompt")))))
+    tout = _nonneg_int(data.get("output", data.get("output_tokens", data.get("completion_tokens", data.get("completion")))))
+    ttot = _nonneg_int(data.get("total", data.get("total_tokens", data.get("totalTokens"))))
+    if tin is None and tout is None and ttot is None:
+        return None
+    tin = tin or 0
+    tout = tout or 0
+    if ttot is None:
+        ttot = tin + tout
+    return {"tokens_input": tin, "tokens_output": tout, "tokens_total": ttot}
+
+
+def parse_opencode_usage(stdout: str) -> dict[str, int] | None:
+    """Extrai tokens (input/output/total) dos eventos JSONL do OpenCode, se presentes."""
+    total_in = total_out = total_all = 0
+    measured = False
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        candidates = [event.get("usage"), event.get("tokens"), event.get("tokenUsage"),
+                      event.get("token_usage")]
+        part = event.get("part")
+        if isinstance(part, dict):
+            candidates += [part.get("usage"), part.get("tokens")]
+        found = None
+        for cand in candidates:
+            found = _usage_from_dict(cand)
+            if found:
+                break
+        if found:
+            measured = True
+            total_in += found["tokens_input"]
+            total_out += found["tokens_output"]
+            total_all += found["tokens_total"]
+    if not measured:
+        return None
+    return {"tokens_input": total_in, "tokens_output": total_out,
+            "tokens_total": total_all}
+
+
 def parse_opencode_error(stdout: str) -> str | None:
     for line in stdout.splitlines():
         line = line.strip()
@@ -121,7 +179,8 @@ class OpenCodeBrain:
                  model: str | None = None, agent: str | None = None,
                  attach_url: str | None = None, standalone: bool = False,
                  auto_permissions: bool = False, timeout: int = 300,
-                 models: list[str] | None = None, event_log=None) -> None:
+                 models: list[str] | None = None, event_log=None,
+                 usage_recorder=None) -> None:
         self.home_root = Path(home_root)
         self.binary = resolve_opencode_binary(binary)
         self.model = model or os.environ.get("OPENCODE_MODEL") or None
@@ -136,6 +195,22 @@ class OpenCodeBrain:
         self.auto_permissions = auto_permissions or os.environ.get("OPENCODE_AUTO") == "1"
         self.timeout = timeout
         self.event_log = event_log
+        self.usage_recorder = usage_recorder
+
+    def _record_usage(self, stdout: str, session_key: str, model: str | None) -> None:
+        if self.usage_recorder is None:
+            return
+        usage = parse_opencode_usage(stdout)
+        if not usage:
+            return
+        try:
+            self.usage_recorder("tokens", {
+                "session_id": session_key,
+                "model": model,
+                **usage,
+            })
+        except Exception:
+            pass
 
     @property
     def log_path(self) -> Path:
@@ -262,7 +337,7 @@ class OpenCodeBrain:
         for model in self.models:
             started = time.monotonic()
             try:
-                text = self._run_text_prompt(prompt, model=model)
+                text = self._run_text_prompt(prompt, model=model, session_key=session_key)
             except BrainUnavailable as exc:
                 last_error = exc
                 detail = str(exc)
@@ -301,7 +376,8 @@ class OpenCodeBrain:
         lines.append("Responda agora apenas com o JSON do envelope tool_calls.")
         return "\n".join(lines)
 
-    def _run_text_prompt(self, prompt: str, model: str | None = None) -> str:
+    def _run_text_prompt(self, prompt: str, model: str | None = None,
+                         session_key: str = "tool-loop") -> str:
         command = self.build_command(prompt, opencode_session=None, model=model)
         try:
             completed = subprocess.run(
@@ -316,6 +392,7 @@ class OpenCodeBrain:
         if completed.returncode != 0 and not text:
             detail = (completed.stderr or completed.stdout).strip()[-500:]
             raise BrainUnavailable(f"OpenCode falhou (exit {completed.returncode}): {detail}")
+        self._record_usage(completed.stdout, session_key, model)
         return text or completed.stdout.strip()
 
     def complete(self, system: str, messages: list[dict], agent_name: str,
@@ -360,6 +437,7 @@ class OpenCodeBrain:
             raise BrainUnavailable(f"OpenCode falhou (exit {completed.returncode}): {detail}")
         if new_session:
             self._save_mapping(session_key, new_session)
+        self._record_usage(completed.stdout, session_key, model)
         self._log_attempt(session_key, model, "success", started)
         return text or completed.stdout.strip()
 

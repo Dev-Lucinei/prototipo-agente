@@ -94,6 +94,8 @@ class ToolLoopConfig:
     approver: Callable[[dict[str, Any]], bool] | None = None
     event_log: EventLog | None = None
     system_context: str = ""
+    usage_recorder: Callable[[dict[str, Any]], None] | None = None
+    quota_check: Callable[[str], dict[str, Any] | None] | None = None
 
 
 class FakeToolBrain:
@@ -489,8 +491,33 @@ class ToolLoop:
         return out
 
     def _execute_one(self, call: ToolCallRequest) -> dict[str, Any]:
+        started = time.monotonic()
+        res = self._execute_one_impl(call)
+        if self.config.usage_recorder is not None and not res.get("_quota_blocked"):
+            payload: dict[str, Any] = {
+                "tool": call.name,
+                "ok": bool(res.get("ok")),
+                "duration_ms": int((time.monotonic() - started) * 1000),
+            }
+            if not res.get("ok"):
+                payload["error_code"] = res.get("error_code")
+            try:
+                self.config.usage_recorder(payload)
+            except Exception:
+                pass
+        return res
+
+    def _execute_one_impl(self, call: ToolCallRequest) -> dict[str, Any]:
         if self._is_cancelled():
             return {"ok": False, "error_code": "cancelled", "message": "cancelado", "details": {}, "_cancelled": True}
+        if self.config.quota_check is not None:
+            blocked = self.config.quota_check("tool_call")
+            if blocked:
+                out = dict(blocked)
+                out["_quota_blocked"] = True
+                out["_terminal"] = True
+                out["_owner"] = call.name
+                return out
         spec = self.registry.get(call.name)
         if spec is None:
             res = err("unknown_tool", f"ferramenta desconhecida: {call.name}", {"name": call.name})
