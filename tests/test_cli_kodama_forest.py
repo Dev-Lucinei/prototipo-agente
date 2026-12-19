@@ -278,7 +278,7 @@ class ApprovalPromptTests(unittest.TestCase):
         with mock.patch("prototype_agent.terminal_ui.ask_approval", return_value="s") as ask:
             approver = _make_interactive_approver(colors, spinner)
             r1 = approver({"tool": "write_file", "path": "a"})
-            r2 = approver({"tool": "write_file", "path": "b"})
+            r2 = approver({"tool": "write_file", "path": "a"})  # mesmo alvo: [s] granular
         self.assertTrue(r1["approved"])
         self.assertTrue(r2["approved"])
         self.assertEqual(ask.call_count, 1)
