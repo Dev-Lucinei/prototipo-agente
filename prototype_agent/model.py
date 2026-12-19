@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import subprocess
 import time
 from datetime import datetime, timezone
@@ -20,7 +21,81 @@ from pathlib import Path
 
 
 class BrainUnavailable(RuntimeError):
-    pass
+    """Cérebro indisponível (transporte, spawn, erro do provedor)."""
+
+
+class BrainQuotaExhausted(BrainUnavailable):
+    """Cota da conta esgotada (free-limit): rotacionar modelo não resolve."""
+
+
+class BrainTimeout(BrainUnavailable):
+    """Cérebro não respondeu dentro do timeout/deadline (hang)."""
+
+
+_QUOTA_MARKERS = (
+    "free-limit", "free_limit", "free usage limit", "free limit",
+    "quota exceeded", "quota_exceeded", "insufficient_quota",
+)
+
+
+def is_quota_error(text: str | None) -> bool:
+    """Distingue cota da conta (fail-fast) de hang/transporte (rotacionável)."""
+    low = str(text or "").lower()
+    if any(marker in low for marker in _QUOTA_MARKERS):
+        return True
+    return "429" in low and ("limit" in low or "quota" in low)
+
+
+def _kill_process_group(proc: subprocess.Popen) -> None:
+    """Mata o grupo inteiro (sem neto órfão): SIGTERM, espera, SIGKILL."""
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        proc.terminate()
+    try:
+        proc.wait(timeout=2)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        proc.kill()
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _run_process(command: list[str], prompt: str | None = None,
+                 timeout: float = 30, cwd=None,
+                 env: dict | None = None) -> subprocess.CompletedProcess:
+    """Executa com stdin controlado e kill de grupo no timeout.
+
+    Causa-raiz histórica: `opencode run` lê stdin até EOF quando não é
+    TTY; herdar um pipe aberto pendurava até o timeout. O prompt vai
+    por stdin (pipe fechado após a escrita, fora da linha de comando);
+    sem prompt, stdin é DEVNULL. Nunca herda o stdin do pai.
+    """
+    try:
+        proc = subprocess.Popen(
+            command, cwd=cwd, env=env,
+            stdin=subprocess.PIPE if prompt is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=True)
+    except OSError as exc:
+        raise BrainUnavailable(f"falha ao executar o cérebro: {exc}") from exc
+    try:
+        stdout, stderr = proc.communicate(input=prompt, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        _kill_process_group(proc)
+        try:
+            proc.communicate(timeout=2)
+        except Exception:
+            pass
+        raise BrainTimeout(
+            f"cérebro não respondeu em {timeout:g}s") from exc
+    return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
 
 
 def resolve_opencode_binary(explicit: str | None = None) -> str:
@@ -38,12 +113,15 @@ def resolve_opencode_binary(explicit: str | None = None) -> str:
 
 
 def _run_capture(command: list[str], timeout: int = 30) -> subprocess.CompletedProcess:
-    return subprocess.run(command, capture_output=True, text=True,
-                          timeout=timeout, check=False)
+    return _run_process(command, timeout=timeout)
 
 
-def doctor(binary: str | None = None) -> dict:
-    """Diagnóstico do cérebro: instalação, versão, modelos free e autenticação."""
+def doctor(binary: str | None = None, probe_timeout: float = 30) -> dict:
+    """Diagnóstico do cérebro: instalação, versão, modelos, auth e sonda real.
+
+    `ready` só é True se uma chamada curta de `run` responder de verdade;
+    hang vira erro tipado de timeout e cota vira quota_exhausted.
+    """
     resolved = resolve_opencode_binary(binary)
     installed = shutil.which(resolved) is not None or Path(resolved).exists()
     report = {
@@ -52,9 +130,12 @@ def doctor(binary: str | None = None) -> dict:
         "version": None,
         "free_models": [],
         "authenticated": False,
+        "probe": {"ok": False, "error": None, "error_code": None},
         "ready": False,
     }
     if not installed:
+        report["probe"]["error"] = "binário não encontrado"
+        report["probe"]["error_code"] = "not_installed"
         return report
     try:
         version = _run_capture([resolved, "--version"])
@@ -67,10 +148,37 @@ def doctor(binary: str | None = None) -> dict:
         auth_text = (auth.stdout + auth.stderr).strip()
         report["authenticated"] = bool(auth_text) and \
             "No authenticated integrations" not in auth_text
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except (BrainUnavailable, OSError) as exc:
         report["error"] = str(exc)
+    # Sonda real: prompt curto por stdin, timeout curto.
+    try:
+        probe = _run_process(
+            [resolved, "run", "--format", "json"],
+            prompt="Responda apenas: OK", timeout=probe_timeout)
+        text, _ = parse_opencode_events(probe.stdout)
+        error = parse_opencode_error(probe.stdout)
+        if error and not text:
+            report["probe"]["error"] = error
+            report["probe"]["error_code"] = (
+                "quota_exhausted" if is_quota_error(error) else "brain_error")
+        elif probe.returncode != 0 and not text:
+            detail = (probe.stderr or probe.stdout).strip()[-300:]
+            report["probe"]["error"] = detail or f"exit {probe.returncode}"
+            report["probe"]["error_code"] = (
+                "quota_exhausted" if is_quota_error(detail) else "brain_error")
+        else:
+            report["probe"]["ok"] = bool(text)
+            if not text:
+                report["probe"]["error"] = "sonda sem texto na resposta"
+                report["probe"]["error_code"] = "brain_error"
+    except BrainTimeout as exc:
+        report["probe"]["error"] = f"timeout: {exc}"
+        report["probe"]["error_code"] = "timeout"
+    except BrainUnavailable as exc:
+        report["probe"]["error"] = str(exc)
+        report["probe"]["error_code"] = "brain_error"
     report["ready"] = bool(report["installed"] and report["authenticated"]
-                           and report["free_models"])
+                           and report["free_models"] and report["probe"]["ok"])
     return report
 
 
@@ -178,7 +286,8 @@ class OpenCodeBrain:
     def __init__(self, home_root: Path, binary: str | None = None,
                  model: str | None = None, agent: str | None = None,
                  attach_url: str | None = None, standalone: bool = False,
-                 auto_permissions: bool = False, timeout: int = 300,
+                 auto_permissions: bool = False, timeout: float = 120,
+                 deadline: float | None = None,
                  models: list[str] | None = None, event_log=None,
                  usage_recorder=None, env_overrides: dict[str, str] | None = None) -> None:
         self.home_root = Path(home_root)
@@ -195,6 +304,9 @@ class OpenCodeBrain:
         self.standalone = standalone or os.environ.get("OPENCODE_STANDALONE") == "1"
         self.auto_permissions = auto_permissions or os.environ.get("OPENCODE_AUTO") == "1"
         self.timeout = timeout
+        env_deadline = os.environ.get("OPENCODE_DEADLINE")
+        self.deadline = deadline if deadline is not None else (
+            float(env_deadline) if env_deadline else 300.0)
         self.event_log = event_log
         self.usage_recorder = usage_recorder
 
@@ -274,8 +386,10 @@ class OpenCodeBrain:
                 entry = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            summary["attempts"] += 1
             outcome = entry.get("outcome", "unknown")
+            if outcome == "started":
+                continue  # rastro em voo, não é tentativa concluída
+            summary["attempts"] += 1
             summary["by_outcome"][outcome] = \
                 summary["by_outcome"].get(outcome, 0) + 1
             per_model = summary["by_model"].setdefault(
@@ -302,8 +416,10 @@ class OpenCodeBrain:
         self.mapping_path.write_text(
             json.dumps(mapping, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    def build_command(self, prompt: str, opencode_session: str | None,
+    def build_command(self, prompt: str | None = None,
+                      opencode_session: str | None = None,
                       model: str | None = None) -> list[str]:
+        # Prompt NÃO vai no argv (visível em `ps`): vai por stdin.
         command = [self.binary, "run", "--format", "json"]
         chosen = model if model is not None else self.model
         if chosen:
@@ -318,7 +434,6 @@ class OpenCodeBrain:
             command.append("--auto")
         if opencode_session:
             command += ["--session", opencode_session]
-        command.append(prompt)
         return command
 
     def _prompt(self, system: str, messages: list[dict], continuing: bool) -> str:
@@ -350,21 +465,54 @@ class OpenCodeBrain:
                 "defina OPENCODE_BIN com o caminho do binário.")
 
         prompt = self._prompt_for_tool_loop(messages, tools_schema=tools_schema, agent_name=agent_name)
+        text = self._call_with_rotation(
+            session_key,
+            lambda model, attempt_timeout: self._run_text_prompt(
+                prompt, model=model, session_key=session_key,
+                attempt_timeout=attempt_timeout))
+        return {"content": text}
+
+    def _call_with_rotation(self, session_key: str, attempt_fn):
+        """Rotação com deadline global e fail-fast de cota.
+
+        Pior caso de uma chamada = self.deadline (default 300s,
+        OPENCODE_DEADLINE), independente do nº de modelos: cada
+        tentativa usa min(self.timeout, tempo restante). Cota da conta
+        (BrainQuotaExhausted) aborta na hora, sem rotacionar.
+        """
+        deadline_at = time.monotonic() + self.deadline
         last_error: BrainUnavailable | None = None
         for model in self.models:
+            remaining = deadline_at - time.monotonic()
+            if remaining <= 0:
+                break
+            attempt_timeout = min(self.timeout, remaining)
             started = time.monotonic()
+            self._log_attempt(session_key, model, "started", started)
             try:
-                text = self._run_text_prompt(prompt, model=model, session_key=session_key)
+                result = attempt_fn(model, attempt_timeout)
+            except BrainQuotaExhausted as exc:
+                self._log_attempt(session_key, model, "free_limit",
+                                  started, str(exc))
+                raise
+            except BrainTimeout as exc:
+                last_error = exc
+                self._log_attempt(session_key, model, "timeout",
+                                  started, str(exc))
+                continue
             except BrainUnavailable as exc:
                 last_error = exc
-                detail = str(exc)
-                outcome = "free_limit" if ("free" in detail.lower() and "limit" in detail.lower()) else "error"
-                self._log_attempt(session_key, model, outcome, started, detail)
+                self._log_attempt(session_key, model, "error",
+                                  started, str(exc))
                 continue
-            # devolve texto bruto; o ToolLoop valida o envelope estrito
             self._log_attempt(session_key, model, "success", started)
-            return {"content": text}
-        raise last_error or BrainUnavailable("OpenCode indisponível")
+            return result
+        if last_error is not None:
+            raise last_error
+        if not self.models:
+            raise BrainUnavailable("OpenCode indisponível: nenhum modelo configurado")
+        raise BrainTimeout(
+            f"cérebro excedeu o deadline global de {self.deadline:g}s")
 
     def _prompt_for_tool_loop(self, messages: list[dict], tools_schema=None, agent_name: str = "agente") -> str:
         lines = [
@@ -394,20 +542,25 @@ class OpenCodeBrain:
         return "\n".join(lines)
 
     def _run_text_prompt(self, prompt: str, model: str | None = None,
-                         session_key: str = "tool-loop") -> str:
-        command = self.build_command(prompt, opencode_session=None, model=model)
-        try:
-            completed = subprocess.run(
-                command, cwd=self.home_root, capture_output=True, text=True,
-                timeout=self.timeout, check=False, env=self._subprocess_env())
-        except subprocess.TimeoutExpired as exc:
-            raise BrainUnavailable(f"OpenCode não respondeu em {self.timeout}s") from exc
+                         session_key: str = "tool-loop",
+                         attempt_timeout: float | None = None) -> str:
+        command = self.build_command(opencode_session=None, model=model)
+        completed = _run_process(
+            command, prompt=prompt, cwd=self.home_root,
+            timeout=attempt_timeout or self.timeout,
+            env=self._subprocess_env())
         text, _ = parse_opencode_events(completed.stdout)
         error = self._redact(parse_opencode_error(completed.stdout))
         if error and not text:
+            if is_quota_error(error):
+                raise BrainQuotaExhausted(
+                    f"cota do cérebro esgotada (free-limit): {error}")
             raise BrainUnavailable(f"OpenCode retornou erro: {error}")
         if completed.returncode != 0 and not text:
             detail = self._redact((completed.stderr or completed.stdout).strip()[-500:])
+            if is_quota_error(detail):
+                raise BrainQuotaExhausted(
+                    f"cota do cérebro esgotada (free-limit): {detail}")
             raise BrainUnavailable(f"OpenCode falhou (exit {completed.returncode}): {detail}")
         self._record_usage(completed.stdout, session_key, model)
         return text or completed.stdout.strip()
@@ -421,43 +574,38 @@ class OpenCodeBrain:
                 "~/.opencode/bin/opencode.")
         opencode_session = self._mapping().get(session_key)
         prompt = self._prompt(system, messages, continuing=bool(opencode_session))
-        last_error: BrainUnavailable | None = None
-        for model in self.models:
-            try:
-                return self._complete_once(
-                    prompt, opencode_session, session_key, model)
-            except BrainUnavailable as exc:
-                last_error = exc
-        raise last_error or BrainUnavailable("OpenCode indisponível")
+        return self._call_with_rotation(
+            session_key,
+            lambda model, attempt_timeout: self._complete_once(
+                prompt, opencode_session, session_key, model,
+                attempt_timeout=attempt_timeout))
 
     def _complete_once(self, prompt: str, opencode_session: str | None,
-                       session_key: str, model: str | None) -> str:
-        command = self.build_command(prompt, opencode_session, model=model)
-        started = time.monotonic()
-        try:
-            completed = subprocess.run(
-                command, cwd=self.home_root, capture_output=True, text=True,
-                timeout=self.timeout, check=False, env=self._subprocess_env())
-        except subprocess.TimeoutExpired as exc:
-            self._log_attempt(session_key, model, "timeout", started)
-            raise BrainUnavailable(
-                f"OpenCode não respondeu em {self.timeout}s"
-                + (f" (modelo {model})" if model else "")) from exc
+                       session_key: str, model: str | None,
+                       attempt_timeout: float | None = None) -> str:
+        command = self.build_command(opencode_session=opencode_session,
+                                     model=model)
+        completed = _run_process(
+            command, prompt=prompt, cwd=self.home_root,
+            timeout=attempt_timeout or self.timeout,
+            env=self._subprocess_env())
         text, new_session = parse_opencode_events(completed.stdout)
         error = self._redact(parse_opencode_error(completed.stdout))
         if error and not text:
-            self._log_attempt(session_key, model, "error", started, error)
+            if is_quota_error(error):
+                raise BrainQuotaExhausted(
+                    f"cota do cérebro esgotada (free-limit): {error}")
             raise BrainUnavailable(f"OpenCode retornou erro: {error}")
         if completed.returncode != 0 and not text:
             detail = self._redact((completed.stderr or completed.stdout).strip()[-500:])
-            self._log_attempt(session_key, model, "error", started, detail)
+            if is_quota_error(detail):
+                raise BrainQuotaExhausted(
+                    f"cota do cérebro esgotada (free-limit): {detail}")
             raise BrainUnavailable(f"OpenCode falhou (exit {completed.returncode}): {detail}")
         if new_session:
             self._save_mapping(session_key, new_session)
         self._record_usage(completed.stdout, session_key, model)
-        self._log_attempt(session_key, model, "success", started)
         return text or completed.stdout.strip()
-
 
 class MockBrain:
     """Cérebro falso determinístico para testes/demonstração offline.

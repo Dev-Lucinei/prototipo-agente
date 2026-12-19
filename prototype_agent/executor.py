@@ -38,7 +38,7 @@ class Executor:
             raise CommandDenied("caminhos absolutos e '..' não são permitidos")
         completed = subprocess.run(
             parts, cwd=self.workspace, capture_output=True, text=True,
-            timeout=self.timeout, check=False)
+            timeout=self.timeout, check=False, stdin=subprocess.DEVNULL)
         return {
             "command": command,
             "exit_code": completed.returncode,

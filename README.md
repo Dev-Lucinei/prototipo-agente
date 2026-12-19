@@ -109,16 +109,23 @@ Variáveis de ambiente:
 |---|---|
 | `OPENCODE_BIN` | caminho do binário (padrão: `opencode` no PATH) |
 | `OPENCODE_MODEL` | modelo no formato `provider/model` |
-| `OPENCODE_MODELS` | lista de modelos separados por vírgula, tentados em ordem quando um atinge limite free ou falha |
+| `OPENCODE_MODELS` | lista de modelos separados por vírgula, tentados em ordem em falha de transporte/hang (cota da conta aborta sem rotacionar) |
+| `OPENCODE_DEADLINE` | deadline global em segundos por chamada do cérebro, incluindo rotação (padrão 300) |
 | `OPENCODE_AGENT` | agente do OpenCode a usar |
 | `OPENCODE_SERVER_URL` | conectar a um `opencode serve` já rodando (`OPENCODE_ATTACH_URL` ainda é aceito) |
 | `OPENCODE_STANDALONE=1` | passar `--standalone` ao `opencode run` |
 | `OPENCODE_AUTO=1` | passar `--auto` (permissões automáticas; use com cuidado) |
 
-A rotação em `OPENCODE_MODELS` tenta cada modelo uma vez e registra cada
-tentativa em `home/state/brain-log.jsonl` (`success`, `timeout`, `error`,
-`free_limit`). Se todos retornarem `provider.free-limit`/cota, o erro é
-propagado de forma tipada e o benchmark orienta parar sem ciclos de repetição.
+Cérebro honesto (Fase 1): o prompt vai por **stdin** (pipe fechado após a
+escrita, fora da linha de comando/`ps`) — herdar stdin aberto pendurava o
+`opencode run` até o timeout. Cota da conta (`provider.free-limit`) aborta
+na hora com `BrainQuotaExhausted`, sem rotacionar modelos; hang vira
+`BrainTimeout`. Cada chamada tem deadline global (`OPENCODE_DEADLINE`,
+padrão 300s) independente do nº de modelos, timeout por tentativa de 120s
+e kill do grupo de processos no timeout. Cada tentativa registra `started`
+e o desfecho (`success`, `timeout`, `error`, `free_limit`) em
+`home/state/brain-log.jsonl`, sem conteúdo. `doctor` só reporta `ready`
+se uma sonda real de `run` responder.
 
 Exemplo apontando para a instalação típica:
 
