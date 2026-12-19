@@ -25,22 +25,8 @@ from .quotas import QuotaExceeded, QuotaLimits
 from .tool_loop import ToolLoop, ToolLoopConfig, _args_summary
 from .tools import ToolContext, build_default_registry
 from .usage import UsageStore
+from .web_ui import UI
 
-UI = """<!doctype html><html lang="pt-BR"><meta charset="utf-8">
-<title>Protótipo de agente</title>
-<style>body{font-family:system-ui;max-width:760px;margin:40px auto;padding:0 16px}
-#log{white-space:pre-wrap;border:1px solid #ccc;border-radius:12px;padding:16px;min-height:300px}
-form{display:flex;gap:8px;margin-top:12px}input{flex:1;padding:10px}button{padding:10px 16px}</style>
-<h1>Protótipo de agente</h1><p>Cérebro: OpenCode. Comandos: /lembrar, /memoria, /shell, /status</p>
-<div id="log"></div>
-<form id="f"><input id="m" autocomplete="off" placeholder="Mensagem"><button>Enviar</button></form>
-<script>
-const log=document.getElementById('log'),f=document.getElementById('f'),m=document.getElementById('m');
-f.onsubmit=async e=>{e.preventDefault();const text=m.value.trim();if(!text)return;m.value='';
-log.textContent+='\\nVocê: '+text+'\\n';const r=await fetch('/api/chat',{method:'POST',
-headers:{'Content-Type':'application/json'},body:JSON.stringify({message:text})});
-const d=await r.json();log.textContent+='Agente: '+(d.reply||d.error)+'\\n';};
-</script></html>"""
 
 
 class AgentDaemon:
@@ -915,7 +901,8 @@ def make_server(daemon: AgentDaemon | None = None, host: str = "127.0.0.1",
             if path == "/api/chat":
                 try:
                     reply = active.chat(str(payload.get("message", "")),
-                                        str(payload.get("session_id", "default")))
+                                        str(payload.get("session_id", "default")),
+                                        approved_id=payload.get("approved_id"))
                     self._send_json(200, {"reply": reply})
                 except QuotaExceeded as exc:
                     self._send_json(429, exc.to_dict())
