@@ -227,7 +227,7 @@ def run_repl(daemon: Any, *, colors: terminal_ui.Colors,
     save_history = _setup_readline(_history_path(daemon)) \
         if input_fn is None else (lambda: None)
     approver = _make_approver(colors, spinner, output, read_line)
-    prompt = colors.paint(PROMPT, "moss")
+    prompt = colors.prompt(PROMPT, "moss")
 
     def emit(text: str = "") -> None:
         output.write(text + "\n")
@@ -277,7 +277,9 @@ def run_repl(daemon: Any, *, colors: terminal_ui.Colors,
                             session_id=session_id)
                     summary = str(result.get("summary") or "").strip()
                     status = str(result.get("status") or "?")
-                    emit(summary or f"Tarefa encerrada com status: {status}.")
+                    emit(terminal_ui.render_reply(
+                        summary or f"Tarefa encerrada com status: {status}.",
+                        colors=colors))
                     if status != "done" and summary:
                         emit(colors.paint(f"(status: {status})", "earth"))
                 elif command in ("/lembrar", "/memoria", "/shell"):
@@ -289,7 +291,7 @@ def run_repl(daemon: Any, *, colors: terminal_ui.Colors,
                     reply = _handle_pending(
                         daemon, message, session_id, colors, spinner,
                         output, read_line, reply)
-                    emit(reply)
+                    emit(terminal_ui.render_reply(reply, colors=colors))
                 elif message.startswith("/"):
                     emit(f"Comando não reconhecido: {command}. "
                          "Use /help para ver os comandos.")
@@ -299,7 +301,7 @@ def run_repl(daemon: Any, *, colors: terminal_ui.Colors,
                     reply = _handle_pending(
                         daemon, message, session_id, colors, spinner,
                         output, read_line, reply)
-                    emit(reply)
+                    emit(terminal_ui.render_reply(reply, colors=colors))
             except QuotaExceeded as exc:
                 emit(colors.paint(
                     f"Cota esgotada: {exc} Nenhuma ação foi executada; "
