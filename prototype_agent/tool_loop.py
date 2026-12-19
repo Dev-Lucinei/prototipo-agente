@@ -661,19 +661,21 @@ class ToolLoop:
     def _is_sensitive_call(self, call: ToolCallRequest) -> bool:
         # if tool context already allows, not sensitive for policy (but tool still guards)
         args = call.args or {}
+        _write = call.name in {"write_file", "edit_file", "apply_patch",
+                               "delete_file", "move_file"}
         for key in ("path", "src", "dst"):
             if key in args and isinstance(args[key], str):
                 try:
                     p = resolve_workspace_path(args[key], self.ctx, for_write=False, allow_sensitive=True)
                     # check if it's sensitive by name
-                    if is_sensitive_path(p, self.ctx.workspace_root):
+                    if is_sensitive_path(p, self.ctx.workspace_root, for_write=_write):
                         return True
                 except Exception:
                     # if path resolves to sensitive, also treat as sensitive
                     # try raw name check
                     try:
                         raw = args[key]
-                        if is_sensitive_path(Path(self.ctx.workspace_root / raw), self.ctx.workspace_root):
+                        if is_sensitive_path(Path(self.ctx.workspace_root / raw), self.ctx.workspace_root, for_write=_write):
                             return True
                     except Exception:
                         pass
@@ -681,7 +683,7 @@ class ToolLoop:
         if "cwd" in args and isinstance(args["cwd"], str):
             try:
                 p = resolve_workspace_path(args["cwd"], self.ctx, for_write=False, allow_sensitive=True)
-                if is_sensitive_path(p, self.ctx.workspace_root):
+                if is_sensitive_path(p, self.ctx.workspace_root, for_write=_write):
                     return True
             except Exception:
                 pass
@@ -695,7 +697,7 @@ class ToolLoop:
                     if p.startswith("a/") or p.startswith("b/"):
                         p = p[2:]
                     try:
-                        if is_sensitive_path(Path(self.ctx.workspace_root / p), self.ctx.workspace_root):
+                        if is_sensitive_path(Path(self.ctx.workspace_root / p), self.ctx.workspace_root, for_write=True):
                             return True
                     except Exception:
                         pass

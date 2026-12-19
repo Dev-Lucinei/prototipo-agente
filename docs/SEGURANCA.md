@@ -131,3 +131,31 @@ Arquivos: `tests/test_fase11_tenancy.py`, `tests/test_fase12_security.py`,
   resumidos com hash/tamanho, nunca conteúdo bruto nem segredo.
 - Eventos legados sem `hash` no início do arquivo são aceitos como prefixo não
   encadeado; a partir do primeiro evento com hash a cadeia é validada.
+
+## Fase 3 — execução e confinamento (decisões)
+
+- **`run_command` é classe C** (decisão registrada): argv livre equivale a
+  shell (`python3 -c`, `sh -c`); uma allowlist estrita quebraria comandos
+  comuns de teste/build. Classe C mantém todos viáveis, sempre com
+  aprovação explícita da ação exata, inclusive em `full_access`.
+- **Env mínimo allowlist** (`env_safety.minimal_env`) para cérebro, git e
+  comandos: segredos de outros tenants, `GIT_DIR`/`GIT_WORK_TREE` e
+  variáveis desconhecidas não entram; BYOK entra só via override do
+  próprio tenant. Git roda sem config global/sistema e sem fsmonitor/hooks.
+- **`.git` em qualquer nível** é sensível (leitura e escrita classe C);
+  escrita em `.github/workflows/` é classe C. Denylist ampliada
+  (`.envrc`, `*.env`, `auth.json`, `*.tfstate`, `*.tfvars`, `kubeconfig`,
+  `*token*`, hardlink `st_nlink > 1`).
+- **Symlink age no link aprovado**, nunca silenciosamente no alvo:
+  escrita/edição/patch/move através de link são recusados; delete remove
+  só o link.
+- **`session_id` validado** (`[A-Za-z0-9][A-Za-z0-9_-]{0,63}`) antes de
+  virar caminho; erro tipado em português, sem vazar path.
+- **Loopback single-tenant protegido**: Host loopback obrigatório
+  (anti DNS-rebinding), Origin externa recusada (anti-CSRF) e token local
+  opcional via `KODAMA_LOCAL_TOKEN` (Bearer ou `X-Kodama-Token`).
+  Multi-tenant segue com API key por tenant.
+- **Lacuna honesta — sem sandbox do SO**: comando aprovado ainda pode
+  acessar rede e caminhos externos, e processo que chama `setsid` escapa
+  do kill de grupo. Sandbox real (container/seccomp) é fase estrutural
+  posterior, decisão de produto.

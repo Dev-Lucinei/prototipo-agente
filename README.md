@@ -254,7 +254,7 @@ Módulos: `prototype_agent/tools.py` (registro/schemas/validação/handlers),
 | `write_file` | B | Escrita atômica (cria/overwrite) |
 | `edit_file` | B | Substituição de ocorrência única exata (atômica) |
 | `apply_patch` | B | Unified diff validado antes, atômico com rollback |
-| `run_command` | B | Execução sem shell (argv), cwd validado, env sanitizado, saída limitada, timeout com kill do process group |
+| `run_command` | C | Execução sem shell (argv), cwd validado, env sanitizado, saída limitada, timeout com kill do process group |
 | `delete_file` | C | Remove arquivo (aprovação explícita) |
 | `move_file` | C | Move/renomeia arquivo (aprovação explícita) |
 | `run_shell` | C | Execução via shell (sempre aprovação explícita) |
@@ -266,12 +266,12 @@ Retorno padronizado: sucesso `{"ok": true, "data": {...}}`; erro
 
 Modos (`--tool-mode`, padrão `approve_writes`):
 
-| Modo | A | B escrita | B execução (`run_command`) | C / sensível |
+| Modo | A | B escrita | C execução (`run_command`/`run_shell`) | C / sensível |
 |---|---|---|---|---|
 | `read_only` | auto | bloqueado | bloqueado | bloqueado (sensível sempre negado) |
 | `approve_writes` (padrão) | auto | aprovação | aprovação | aprovação |
 | `approve_exec` | auto | auto | aprovação | aprovação |
-| `full_access` | auto | auto | auto | aprovação |
+| `full_access` | auto | auto | aprovação | aprovação |
 
 Regras: nenhum modo burla confinamento de workspace, bloqueio de `.git/` ou
 caminhos sensíveis. Acesso a sensíveis (`.env*` exceto `.env.example/.sample/.template`,

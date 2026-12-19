@@ -20,6 +20,22 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+
+def validate_session_id(session_id) -> str:
+    """Valida session_id antes de virar caminho em disco.
+
+    Erro tipado em português, sem vazar caminho. Rejeita travessia,
+    separadores, espaços e ids longos demais.
+    """
+    if not isinstance(session_id, str) or not _SESSION_ID_RE.match(session_id):
+        raise ValueError(
+            "session_id inválido: use 1-64 caracteres [A-Za-z0-9_-], "
+            "começando por letra ou número")
+    return session_id
+
+
 CONTEXT_FILES = [
     ("AGENTS.md", "Protocolos operacionais"),
     ("IDENTITY.md", "Identidade"),
@@ -131,6 +147,9 @@ class Session:
     _messages_cache: list[dict] | None = field(default=None, repr=False, compare=False)
     _cache_stamp: tuple[int, int] | None = field(default=None, repr=False, compare=False)
     _compaction_count_cache: int | None = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        validate_session_id(self.session_id)
 
     @property
     def directory(self) -> Path:

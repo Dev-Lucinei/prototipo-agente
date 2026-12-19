@@ -18,6 +18,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from .env_safety import minimal_env
+
 
 # ---------------------------------------------------------------------------
 # Result helpers
@@ -85,9 +87,11 @@ class ToolContext:
 
 SENSITIVE_BASENAMES = {
     ".env",
+    ".envrc",
     ".npmrc",
     ".pypirc",
     ".netrc",
+    ".git-credentials",
     "id_rsa",
     "id_ed25519",
     "id_ecdsa",
@@ -95,12 +99,17 @@ SENSITIVE_BASENAMES = {
     "credentials",
     "credentials.json",
     "service-account.json",
+    "auth.json",
+    "terraform.tfstate",
+    "terraform.tfstate.backup",
+    "kubeconfig",
+    "token.txt",
 }
 SENSITIVE_SUFFIXES = (
     ".pem", ".key", ".p12", ".pfx", ".jks", ".keystore",
-    ".kdbx",
+    ".kdbx", ".tfstate", ".tfvars",
 )
-SENSITIVE_DIR_NAMES = {".ssh", ".aws", ".gnupg"}
+SENSITIVE_DIR_NAMES = {".ssh", ".aws", ".gnupg", ".kube", ".docker"}
 
 
 def _is_env_secret_name(name: str) -> bool:
@@ -113,10 +122,15 @@ def _is_env_secret_name(name: str) -> bool:
     return False
 
 
-def is_sensitive_path(path: Path, workspace_root: Path) -> bool:
+def is_sensitive_path(path: Path, workspace_root: Path, *,
+                      for_write: bool = False) -> bool:
     """Detecta caminhos sensíveis por nome/localização.
 
     Exceção explícita: .env.example/.env.sample/.env.template.
+    ``.git`` em qualquer nível é sensível (ilegível sem aprovação classe C);
+    escrita em ``.github/workflows/`` (CI) também é classe C.
+    Hardlink (st_nlink > 1) é sensível: pode apontar para fora do workspace
+    sem nenhum sinal no caminho.
     """
     try:
         rel = path.resolve().relative_to(workspace_root.resolve())
@@ -125,10 +139,21 @@ def is_sensitive_path(path: Path, workspace_root: Path) -> bool:
         rel = path
     parts = rel.parts if isinstance(rel, Path) else Path(rel).parts
     name = path.name.lower()
+    if any(part == ".git" for part in parts):
+        return True
+    if for_write and len(parts) >= 2 and parts[0] == ".github" \
+            and parts[1] == "workflows":
+        return True
     # sensitive dirs in path
     for part in parts:
         if part.lower() in SENSITIVE_DIR_NAMES:
             return True
+    try:
+        if path.is_file() and not path.is_symlink() \
+                and path.stat().st_nlink > 1:
+            return True
+    except OSError:
+        pass
     # env variants
     if _is_env_secret_name(name) or _is_env_secret_name(path.name):
         # explicit allowlist
@@ -137,6 +162,10 @@ def is_sensitive_path(path: Path, workspace_root: Path) -> bool:
         return True
     if name in SENSITIVE_BASENAMES:
         return True
+    # variantes de env: prod.env, staging.env (exceto exemplos)
+    if name.endswith(".env") and not name.endswith(
+            (".example.env", ".sample.env", ".template.env")):
+        return True
     # private key / cert-with-key patterns
     for suf in SENSITIVE_SUFFIXES:
         if name.endswith(suf):
@@ -144,7 +173,11 @@ def is_sensitive_path(path: Path, workspace_root: Path) -> bool:
     # common credential filenames
     if "credential" in name and not name.endswith(".example"):
         return True
-    if name.startswith("secret") and not name.endswith(".example"):
+    if "secret" in name and not name.endswith(".example"):
+        return True
+    if "token" in name and not name.endswith(".example"):
+        return True
+    if name.startswith("auth") and name.endswith(".json"):
         return True
     return False
 
@@ -213,22 +246,24 @@ def resolve_workspace_path(raw: str, ctx: ToolContext, *, for_write: bool = Fals
             raise ToolError("path_escape", "pai real fora do workspace", {"path": raw})
         # also ensure no component up to parent is escaping symlink (already checked above)
 
-    # block .git writes
-    if for_write:
-        try:
-            rel = norm.resolve(strict=False).relative_to(root)
-        except Exception:
-            rel = Path(raw)
-        rel_parts = rel.parts
-        if rel_parts and rel_parts[0] == ".git":
-            raise ToolError("git_write_blocked", "escrita em .git/ não permitida", {"path": raw})
+    # .git em qualquer nível: escrita só com aprovação classe C
+    # (allow_sensitive); sem ela, bloqueio tipado e zero efeito.
+    lexical_parts = Path(raw).parts
+    if for_write and ".git" in lexical_parts \
+            and not (allow_sensitive or ctx.allow_sensitive):
+        raise ToolError("git_write_blocked",
+                        "escrita em .git/ exige aprovação explícita (classe C)",
+                        {"path": raw})
 
-    # sensitive paths
-    sensitive = is_sensitive_path(norm, root)
+    # sensitive paths (inclui .git leitura, CI escrita, hardlink)
+    sensitive = is_sensitive_path(norm, root, for_write=for_write)
     if sensitive and not (allow_sensitive or ctx.allow_sensitive):
         raise ToolError("sensitive_path", "acesso a caminho sensível bloqueado", {"path": raw})
 
-    return norm
+    # Retorna o caminho LÉXICO (não resolvido): symlink age no link
+    # aprovado, nunca silenciosamente no alvo. O confinamento já foi
+    # validado sobre o caminho real acima.
+    return candidate
 
 
 # ---------------------------------------------------------------------------
@@ -250,9 +285,10 @@ def is_gitignored(path: Path, root: Path) -> bool:
         try:
             # --no-index allows checking files not in index; respects .gitignore
             cp = subprocess.run(
-                ["git", "-C", str(root), "check-ignore", "-q", "--no-index", "--", str(rel)],
+                ["git", "-c", "core.fsmonitor=", "-c", "core.hooksPath=/dev/null",
+                 "-C", str(root), "check-ignore", "-q", "--no-index", "--", str(rel)],
                 capture_output=True, text=True, check=False,
-                stdin=subprocess.DEVNULL)
+                stdin=subprocess.DEVNULL, env=minimal_env())
             if cp.returncode == 0:
                 return True
             if cp.returncode == 1:
@@ -605,7 +641,7 @@ def _run_search_rg(pattern: str, base: Path, root: Path, max_matches: int) -> li
     ]
     try:
         cp = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=30,
-                                stdin=subprocess.DEVNULL)
+                                stdin=subprocess.DEVNULL, env=minimal_env())
     except Exception:
         return None
     # rg exit 0 = matches, 1 = no matches, others = error
@@ -772,14 +808,16 @@ def _git_cmd(ctx: ToolContext, args: list[str], timeout: int = 30) -> dict[str, 
     root = ctx.workspace_root.resolve()
     if not (root / ".git").exists():
         # maybe inside a git repo but .git is above? check
-        probe = subprocess.run(["git", "-C", str(root), "rev-parse", "--is-inside-work-tree"],
+        probe = subprocess.run(["git", "-c", "core.fsmonitor=", "-C", str(root),
+                                "rev-parse", "--is-inside-work-tree"],
                                capture_output=True, text=True, check=False,
-                               stdin=subprocess.DEVNULL)
+                               stdin=subprocess.DEVNULL, env=minimal_env())
         if probe.returncode != 0:
             return err("not_a_git_repo", "workspace não é um repositório git", {"cwd": str(root)})
     cmd = [
         "git",
         "-c", "core.hooksPath=/dev/null",
+        "-c", "core.fsmonitor=",
         "-c", "core.pager=cat",
         "-c", "diff.external=",
         "-c", "diff.noprefix=false",
@@ -789,7 +827,7 @@ def _git_cmd(ctx: ToolContext, args: list[str], timeout: int = 30) -> dict[str, 
     try:
         cp = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout,
                             stdin=subprocess.DEVNULL,
-                            env={**os.environ, "GIT_PAGER": "cat", "PAGER": "cat"})
+                            env=minimal_env())
     except subprocess.TimeoutExpired:
         return err("timeout", "git command timeout", {"args": args})
     except Exception as e:
@@ -1053,7 +1091,7 @@ def build_default_registry() -> ToolRegistry:
     # Stage 3: execução
     reg.register(ToolSpec(
         name="run_command",
-        description="Executa comando sem shell (argv), cwd validado, stdin fechado, saída limitada, timeout com kill de process group, env sanitizado. Sem sandbox do SO: comando aprovado pode acessar rede/caminhos externos.",
+        description="Executa comando sem shell (argv), classe C (sempre requer aprovação explícita: argv livre equivale a shell, ex. python3 -c/sh -c), cwd validado, stdin fechado, saída limitada, timeout com kill de process group, env mínimo allowlist. Sem sandbox do SO: comando aprovado pode acessar rede/caminhos externos.",
         schema={
             "type": "object",
             "properties": {
@@ -1063,7 +1101,7 @@ def build_default_registry() -> ToolRegistry:
             "required": ["argv"],
             "additionalProperties": False,
         },
-        action_class="B",
+        action_class="C",
         handler=_tool_run_command,
     ))
 
@@ -1465,54 +1503,16 @@ def _tool_move_file(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
 # Stage 3: execution
 # ---------------------------------------------------------------------------
 
-_SENSITIVE_ENV_PATTERNS = (
-    "KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH",
-    "COOKIE", "SESSION", "PRIVATE", "AWS_", "GCP_", "AZURE_", "OPENAI",
-    "ANTHROPIC", "OPENCODE", "SSH_", "GITHUB_TOKEN", "GH_TOKEN", "NPM_TOKEN",
-    "PYPI_TOKEN", "APIKEY", "API_KEY", "ACCESS_KEY", "CLIENT_SECRET",
-)
-_SAFE_ENV_KEEP = {
-    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE",
-    "TERM", "TMPDIR", "TMP", "TEMP", "PWD", "OLDPWD", "VIRTUAL_ENV",
-    "PYTHONPATH", "PYTHONIOENCODING", "PYTHONUTF8", "COLORTERM", "NO_COLOR",
-    "CI", "PAGER", "GIT_PAGER", "EDITOR",
-}
-
-
 def _sanitize_env(extra_allow: set[str] | None = None) -> dict[str, str]:
-    env: dict[str, str] = {}
-    extra_allow = extra_allow or set()
-    for k, v in os.environ.items():
-        ku = k.upper()
-        if k in extra_allow or k in _SAFE_ENV_KEEP:
-            # still block if it looks obviously sensitive
-            if any(p in ku for p in ("SECRET", "TOKEN", "PASSWORD", "PRIVATE_KEY", "CREDENTIAL")) and k not in ("GIT_PAGER",):
-                continue
-            env[k] = v
-            continue
-        if any(p in ku for p in _SENSITIVE_ENV_PATTERNS):
-            continue
-        # default: keep non-sensitive-looking vars (like HOSTNAME) but be cautious
-        # keep only relatively safe names
-        if ku.startswith(("LC_", "XDG_", "LESS", "PIP_", "UV_", "NODE_", "NPM_CONFIG_CACHE")):
-            env[k] = v
-            continue
-        # drop unknown by default? safer to keep basic ones; drop others
-        # allow common benign vars
-        if re.fullmatch(r"[A-Z_][A-Z0-9_]*", ku) and len(ku) <= 64:
-            # skip if looks sensitive-ish
-            # keep if simple benign
-            if ku in {"DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"}:
-                continue
-            # allow common dev vars that are not secrets
-            if ku.startswith(("CARGO_", "RUSTUP_", "GOPATH", "GOROOT")):
-                env[k] = v
-    # ensure basics
-    env["PAGER"] = "cat"
-    env["GIT_PAGER"] = "cat"
-    env.setdefault("PATH", os.environ.get("PATH", ""))
-    env.setdefault("HOME", os.environ.get("HOME", ""))
-    env.setdefault("LANG", os.environ.get("LANG", "C.UTF-8"))
+    """Env mínimo allowlist (ver env_safety). Nomes extras explícitos só
+    passam se não parecerem segredo."""
+    env = minimal_env()
+    for key in (extra_allow or set()):
+        if key in os.environ and not any(
+                pat in key.upper() for pat in
+                ("SECRET", "TOKEN", "PASSWORD", "PRIVATE", "CREDENTIAL",
+                 "API_KEY", "AUTH")):
+            env[key] = os.environ[key]
     return env
 
 
@@ -1645,31 +1645,55 @@ def _read_limited_output(proc: subprocess.Popen, max_bytes: int, timeout: int, c
 
 
 def _kill_process_group(proc: subprocess.Popen) -> None:
+    """Mata o grupo inteiro (líder + filhos/netos), incondicional.
+
+    SIGTERM no grupo, espera curta e SIGKILL se restar alguém — inclusive
+    neto em background após o líder sair normalmente.
+    """
+    import signal as _signal
+    pgid = proc.pid  # start_new_session: pgid == pid do líder
     try:
-        pgid = os.getpgid(proc.pid)
-    except Exception:
-        pgid = None
-    try:
-        if pgid is not None:
-            os.killpg(pgid, 15)
-        else:
+        os.killpg(pgid, _signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
             proc.terminate()
-    except Exception:
-        pass
+        except Exception:
+            pass
+    leader_exited = True
     try:
         proc.wait(timeout=2)
     except Exception:
+        leader_exited = False
+    if not leader_exited:
         try:
-            if pgid is not None:
-                os.killpg(pgid, 9)
-            else:
+            os.killpg(pgid, _signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
                 proc.kill()
-        except Exception:
-            pass
+            except Exception:
+                pass
         try:
             proc.wait(timeout=2)
         except Exception:
             pass
+    # resta alguém no grupo?
+    for _ in range(10):
+        try:
+            os.killpg(pgid, 0)
+        except (ProcessLookupError, PermissionError, OSError):
+            return
+        time.sleep(0.05)
+    try:
+        os.killpg(pgid, _signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=2)
+    except Exception:
+        pass
 
 
 def _run_exec(argv: list[str], cwd: Path, ctx: ToolContext, *, shell: bool = False,
@@ -1779,6 +1803,7 @@ def _run_exec(argv: list[str], cwd: Path, ctx: ToolContext, *, shell: bool = Fal
             "timed_out": False,
         })
     finally:
+        _kill_process_group(proc)
         for s in (proc.stdout, proc.stderr):
             try:
                 if s:
