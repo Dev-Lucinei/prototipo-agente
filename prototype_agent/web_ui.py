@@ -239,33 +239,58 @@ function addApproval(p){
   const title=document.createElement('h3');
   title.textContent='Kodama quer executar uma ação';
   const badge=document.createElement('span');badge.className='badge';
-  badge.textContent='classe '+(p.action_class||'?')+' · aprovação necessária';
+  badge.textContent='classe '+(p.action_class||'?')+' · aprovação necessária'
+    +(p.expires_at?' · expira '+new Date(p.expires_at).toLocaleTimeString('pt-BR'):'');
   const detail=document.createElement('div');detail.className='detail mono';
-  detail.textContent=[p.tool||p.action,p.path,p.cwd,
+  // Ação exata (argv/alvo/args resumidos sem conteúdo/segredo).
+  detail.textContent=[p.tool||p.action,
+    p.argv?('argv='+JSON.stringify(p.argv)):'',
+    p.path?('path='+p.path):'',p.cwd?('cwd='+p.cwd):'',
     p.args_summary?JSON.stringify(p.args_summary):'',p.reason]
-    .filter(Boolean).join('\\n');
+    .filter(Boolean).join('\n');
   const actions=document.createElement('div');actions.className='actions';
   const approve=document.createElement('button');approve.type='button';
   approve.className='primary';approve.textContent='Aprovar e continuar';
-  approve.onclick=async()=>{
-    approve.disabled=true;
-    try{
-      await api('/api/approvals/approve',{method:'POST',
-        body:JSON.stringify({approval_id:p.approval_id})});
-      card.remove();
-      if(lastMessage)await send(lastMessage,p.approval_id);
-    }catch(e){errorBox.textContent=e.message;approve.disabled=false}
-  };
   const reject=document.createElement('button');reject.type='button';
   reject.textContent='Rejeitar';
-  reject.onclick=()=>{card.remove();
-    addMessage('agent','Ação rejeitada — nada foi executado.')};
+  const always=document.createElement('button');always.type='button';
+  always.textContent='Sempre permitir (esta ferramenta e alvo)';
+  const decide=async(kind)=>{
+    // Trava de reenvio: um clique decide uma vez.
+    [approve,reject,always].forEach(b=>b.disabled=true);
+    try{
+      if(kind==='reject'){
+        await api('/api/approvals/reject',{method:'POST',
+          body:JSON.stringify({approval_id:p.approval_id})});
+        card.remove();
+        addMessage('agent','Ação rejeitada — nada foi executado.');
+        refreshApprovals();return;
+      }
+      await api('/api/approvals/approve',{method:'POST',
+        body:JSON.stringify({approval_id:p.approval_id,
+          always_allow:kind==='always'})});
+      card.remove();
+      if(lastMessage)await send(lastMessage,p.approval_id);
+    }catch(e){
+      errorBox.textContent=e.message;
+      [approve,reject,always].forEach(b=>b.disabled=false);
+      refreshApprovals();
+    }
+  };
+  approve.onclick=()=>decide('approve');
+  reject.onclick=()=>decide('reject');
+  always.onclick=()=>decide('always');
   actions.append(approve,reject);
+  // [s] granular nunca para classe C.
+  if(p.action_class!=='C')actions.append(always);
   card.append(title,badge,detail,actions);
   chat.appendChild(card);chat.scrollTop=chat.scrollHeight;
 }
 let lastMessage='';
+let sending=false;
 async function send(text,approvedId){
+  if(sending&&!approvedId)return;
+  sending=true;
   errorBox.textContent='';addTyping();
   try{
     const payload={message:text,session_id:sessionId};
@@ -278,6 +303,7 @@ async function send(text,approvedId){
     errorBox.textContent='Não consegui concluir: '+e.message;
     input.value=text;
   }
+  sending=false;
   refreshStatus();refreshApprovals();
 }
 form.onsubmit=async e=>{

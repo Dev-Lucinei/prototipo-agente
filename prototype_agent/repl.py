@@ -9,6 +9,7 @@ e voltam ao prompt, sem derrubar o REPL nem reenviar a mensagem.
 from __future__ import annotations
 
 import sys
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable, TextIO
@@ -53,18 +54,53 @@ def _history_path(daemon: Any) -> Path | None:
     return Path(root) / "state" / "repl-history"
 
 
+class AlwaysGranular:
+    """[s]empre permitir granular: só mesma ferramenta+alvo, com
+    expiração, nunca classe C, sem promover o modo global."""
+
+    def __init__(self, ttl_seconds: float = 300.0):
+        self.ttl = ttl_seconds
+        self._grants: dict[tuple, float] = {}
+
+    @staticmethod
+    def _key(req: dict[str, Any]) -> tuple:
+        tool = str(req.get("tool") or req.get("action") or "")
+        args = req.get("args") or {}
+        target = (req.get("path") or args.get("path") or args.get("src")
+                  or req.get("cwd") or args.get("cwd") or "")
+        if tool == "run_command":
+            import hashlib, json
+            raw = json.dumps(
+                {"argv": req.get("argv") or args.get("argv"),
+                 "cwd": req.get("cwd") or args.get("cwd")},
+                ensure_ascii=False, sort_keys=True, default=str)
+            target = "argv:" + hashlib.sha256(raw.encode()).hexdigest()
+        return (tool, str(target))
+
+    def allows(self, req: dict[str, Any]) -> bool:
+        if str(req.get("action_class")) == "C":
+            return False
+        expires = self._grants.get(self._key(req))
+        return bool(expires and expires > time.monotonic())
+
+    def remember(self, req: dict[str, Any]) -> bool:
+        if str(req.get("action_class")) == "C":
+            return False
+        self._grants[self._key(req)] = time.monotonic() + self.ttl
+        return True
+
+
 def _make_approver(colors: terminal_ui.Colors, spinner: terminal_ui.Spinner,
                    output: TextIO,
                    read_line: Callable[[str], str]):
     """Aprovador [a]/[r]/[s] ligado ao ToolLoop real (A/B/C intactos)."""
-    always_allowed: set[str] = set()
+    always = AlwaysGranular()
     counter = {"n": 0}
 
     def approver(req: dict[str, Any]) -> dict[str, Any]:
-        tool = str(req.get("tool") or req.get("action") or "desconhecida")
         counter["n"] += 1
         approval_id = f"repl-{counter['n']:04d}"
-        if tool in always_allowed:
+        if always.allows(req):
             return {"approved": True, "approval_id": f"{approval_id}-always"}
         spinner.pause()
         try:
@@ -73,7 +109,7 @@ def _make_approver(colors: terminal_ui.Colors, spinner: terminal_ui.Spinner,
         finally:
             spinner.resume()
         if choice == "s":
-            always_allowed.add(tool)
+            always.remember(req)
             return {"approved": True, "approval_id": f"{approval_id}-always"}
         if choice == "a":
             return {"approved": True, "approval_id": approval_id}
@@ -127,7 +163,7 @@ def _handle_pending(daemon: Any, message: str, session_id: str,
                     reply: str) -> str:
     """Aprovações pendentes do chat, decididas inline com [a]/[r]/[s]."""
     processed: set[str] = set()
-    always_allowed: set[str] = set()
+    always = AlwaysGranular()
     for _ in range(6):
         pending_fn = getattr(daemon, "pending_approvals", None)
         if not callable(pending_fn):
@@ -142,7 +178,7 @@ def _handle_pending(daemon: Any, message: str, session_id: str,
         item = pending[-1]
         approval_id = item.get("approval_id")
         tool = str(item.get("tool") or item.get("action") or "desconhecida")
-        if tool in always_allowed:
+        if always.allows(item):
             choice = "s"
         else:
             spinner.pause()
@@ -153,12 +189,18 @@ def _handle_pending(daemon: Any, message: str, session_id: str,
                 spinner.resume()
         processed.add(str(approval_id))
         if choice not in ("a", "s"):
+            reject_fn = getattr(daemon, "reject", None)
+            if callable(reject_fn):
+                try:
+                    reject_fn(approval_id)
+                except Exception:
+                    pass
             return reply + "\nAção rejeitada: nenhum efeito colateral foi executado."
-        if choice == "s":
-            always_allowed.add(tool)
         approve_fn = getattr(daemon, "approve", None)
         if callable(approve_fn):
             try:
+                approve_fn(approval_id, always_allow=(choice == "s"))
+            except TypeError:
                 approve_fn(approval_id)
             except Exception:
                 pass

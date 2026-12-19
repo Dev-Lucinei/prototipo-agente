@@ -278,9 +278,15 @@ caminhos sensíveis. Acesso a sensíveis (`.env*` exceto `.env.example/.sample/.
 chaves privadas, credenciais, `.ssh/`, `.aws/` etc.) exige aprovação explícita
 (classe C) em qualquer modo. Configuração/modo inválido falha seguro (nega).
 
-Aprovação mostra ação exata (caminho, diff/args/cwd/resumo) e usa fingerprint
-(hash) do alvo: se o arquivo mudar entre aprovação e execução, a aprovação é
-invalidada.
+Aprovação mostra a ação exata e é vinculada a tenant + sessão + ferramenta +
+hash de **todos** os argumentos e dos arquivos alvo: trocar argv/comando/
+conteúdo, reusar o id (uso único), usar em outra sessão/tenant ou após a
+expiração (`KODAMA_APPROVAL_TTL_SECONDS`, padrão 300s) invalida com zero
+efeito. Rejeição é real e definitiva. "Sempre permitir" é granular (mesma
+ferramenta+alvo, com expiração, nunca classe C) e não promove o modo global.
+O cérebro OpenCode roda por padrão com agente sem ferramentas nativas
+(`kodama_tool_brain`, `permission: {"*": "deny"}` em `opencode.json` da casa);
+agente próprio explícito via `OPENCODE_AGENT` é respeitado.
 
 ### Segurança e limites
 
@@ -327,7 +333,9 @@ invalidada.
 - `GET /api/tools` — lista ferramentas, schemas e modo.
 - `POST /api/tools/call` — chamada direta (`{"name","args","session_id","approved_id"}`) com contrato `{"ok":true,"data":...}` ou `{"ok":false,"error_code","message","details":...}`; aplica validação, policy, aprovação e auditoria (sem efeito colateral quando bloqueado).
 - `GET /api/approvals` — pendências.
-- `POST /api/approvals/approve` — registra aprovação explícita.
+- `POST /api/approvals/approve` — aprova (`{"approval_id","always_allow"?}`);
+  404 se inexistente, 409 se rejeitada/expirada/consumida.
+- `POST /api/approvals/reject` — rejeita de forma definitiva (mesmos códigos).
 
 ### /shell legado
 

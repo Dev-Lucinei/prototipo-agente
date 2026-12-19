@@ -230,7 +230,14 @@ def _parse_tool_calls_from_text(text: str) -> tuple[list[ToolCallRequest], list[
 
 def _approval_fingerprint(tool_name: str, args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     """Gera fingerprint para invalidar aprovação se alvo mudou."""
-    fp: dict[str, Any] = {"tool": tool_name}
+    # Vínculo total: hash canônico de TODOS os argumentos (argv, command,
+    # content, patch, cwd...). Trocar qualquer arg invalida a aprovação.
+    canonical = json.dumps(args or {}, ensure_ascii=False, sort_keys=True,
+                           separators=(",", ":"), default=str)
+    fp: dict[str, Any] = {
+        "tool": tool_name,
+        "args_hash": hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+    }
     paths = []
     for key in ("path", "src", "dst"):
         if key in args and isinstance(args[key], str):
@@ -542,6 +549,7 @@ class ToolLoop:
                     "reason": decision.reason,
                     "sensitive": sensitive,
                     "fingerprint": fingerprint,
+                    "args": dict(call.args),
                 }
                 # fill in command/path details for display
                 if "path" in call.args:

@@ -134,9 +134,9 @@ class AuthAndIsolationTests(unittest.TestCase):
         # beta não pode aprovar aprovação de alpha
         status, body, _ = self.harness.json_request(
             "POST", "/api/approvals/approve", key=self.beta, body={"approval_id": aid})
-        self.assertEqual(status, 200)
+        self.assertEqual(status, 404)
         self.assertFalse(body["ok"])
-        self.assertEqual(body["data"]["reason"], "not_found")
+        self.assertEqual(body["details"]["reason"], "not_found")
 
         # alpha aprova e escreve
         status, body, _ = self.harness.json_request(

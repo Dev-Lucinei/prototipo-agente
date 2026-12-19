@@ -127,7 +127,7 @@ class PackagingTests(unittest.TestCase):
         out = proc.stdout
         self.assertIn("health (público): HTTP 200", out)
         self.assertIn("status sem chave: HTTP 401", out)
-        self.assertIn("beta tenta aprovar aprovação de alpha: HTTP 200", out)
+        self.assertIn("beta tenta aprovar aprovação de alpha: HTTP 404", out)
         self.assertIn('"reason": "not_found"', out)
         self.assertIn("beta tenta ler workspace de alpha", out)
         self.assertIn("path_escape", out)
