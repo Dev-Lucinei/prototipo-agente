@@ -280,6 +280,43 @@ def parse_opencode_error(stdout: str) -> str | None:
     return None
 
 
+# Agente padrão do cérebro: sem ferramentas nativas do OpenCode.
+# Quem executa é a camada de ferramentas do Kodama (política/aprovação/
+# auditoria); o cérebro só devolve o envelope JSON. Agente próprio
+# explícito (argumento ou OPENCODE_AGENT) é respeitado como configurado.
+DEFAULT_TOOL_BRAIN_AGENT = "kodama_tool_brain"
+
+
+def ensure_tool_brain_config(home_root: Path,
+                             agent: str = DEFAULT_TOOL_BRAIN_AGENT) -> Path:
+    """Garante opencode.json na casa com o agente deny, mesclando o
+    existente sem apagar chaves do usuário."""
+    path = Path(home_root) / "opencode.json"
+    config: dict = {}
+    if path.exists():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                config = loaded
+        except (OSError, json.JSONDecodeError):
+            config = {}
+    agents = config.get("agent")
+    if not isinstance(agents, dict):
+        agents = {}
+        config["agent"] = agents
+    agents[agent] = {
+        "description": "Cérebro do Kodama: responde apenas envelope JSON; "
+                       "sem ferramentas nativas.",
+        "mode": "primary",
+        "permission": {"*": "deny"},
+    }
+    config.setdefault("$schema", "https://opencode.ai/config.json")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(config, ensure_ascii=False, indent=2),
+                    encoding="utf-8")
+    return path
+
+
 class OpenCodeBrain:
     name = "opencode"
 
@@ -298,7 +335,16 @@ class OpenCodeBrain:
                       os.environ.get("OPENCODE_MODELS", "").split(",") if m.strip()]
         self.models = models or env_models or \
             ([self.model] if self.model else [None])
-        self.agent = agent or os.environ.get("OPENCODE_AGENT") or None
+        explicit_agent = agent or os.environ.get("OPENCODE_AGENT") or None
+        if explicit_agent:
+            self.agent = explicit_agent
+        else:
+            # Padrão seguro: sem ferramentas nativas fora da política.
+            self.agent = DEFAULT_TOOL_BRAIN_AGENT
+            try:
+                ensure_tool_brain_config(self.home_root, self.agent)
+            except OSError:
+                pass  # build_command ainda passa --agent; erro surge tipado
         self.attach_url = attach_url or os.environ.get("OPENCODE_SERVER_URL") \
             or os.environ.get("OPENCODE_ATTACH_URL") or None
         self.standalone = standalone or os.environ.get("OPENCODE_STANDALONE") == "1"

@@ -6,11 +6,13 @@ sessões, oferece canais (CLI/HTTP) e roda heartbeat/agendamentos.
 """
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
+import os
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -33,7 +35,8 @@ class AgentDaemon:
     def __init__(self, home_root: str | Path, brain=None, allow_shell: bool = False,
                  tool_mode: str | ToolMode = DEFAULT_TOOL_MODE, *,
                  tenant_id: str = "default", usage_store: UsageStore | None = None,
-                 quotas: QuotaLimits | dict | None = None) -> None:
+                 quotas: QuotaLimits | dict | None = None,
+                 approval_ttl_seconds: float | None = None) -> None:
         self.tenant_id = tenant_id
         if isinstance(quotas, dict):
             quotas = QuotaLimits.from_dict(quotas, tenant_id=tenant_id)
@@ -55,7 +58,21 @@ class AgentDaemon:
         self._stop = threading.Event()
         self._heartbeat_thread: threading.Thread | None = None
         self._pending_approvals: dict[str, dict] = {}
+        # Compat: ids aprovados ainda não consumidos/expirados (derivado).
         self._approved_ids: set[str] = set()
+        self._approval_lock = threading.RLock()
+        if approval_ttl_seconds is None:
+            try:
+                approval_ttl_seconds = float(
+                    os.environ.get("KODAMA_APPROVAL_TTL_SECONDS", "300"))
+            except ValueError:
+                approval_ttl_seconds = 300.0
+        self.approval_ttl_seconds = max(0.01, float(approval_ttl_seconds))
+        # [s]empre permitir granular: (tenant, sessão, ferramenta, alvo)
+        # -> expiração monotônica. Nunca classe C, nunca promove o modo.
+        self._always_grants: dict[tuple, float] = {}
+        # Idempotência de reenvio aprovado no chat: approval_id -> resposta.
+        self._approved_chat_replies: dict[str, str] = {}
 
     def session(self, session_id: str = "default") -> Session:
         if session_id not in self._sessions:
@@ -132,57 +149,226 @@ class AgentDaemon:
         except Exception:
             pass
 
-    def pending_approvals(self) -> list[dict]:
-        return [dict(v) for v in self._pending_approvals.values() if not v.get("approved")]
+    # --- aprovações vinculadas, uso único, com expiração -------------------
+    def _approval_target(self, tool: str | None, args: dict | None,
+                         path=None, argv=None, cwd=None) -> str:
+        args = args or {}
+        if tool == "run_command":
+            raw = json.dumps({"argv": argv if argv is not None else args.get("argv"),
+                              "cwd": cwd if cwd is not None else args.get("cwd")},
+                             ensure_ascii=False, sort_keys=True, default=str)
+            return "argv:" + hashlib.sha256(raw.encode()).hexdigest()
+        for key in ("path", "src", "dst"):
+            if args.get(key):
+                return f"{key}:{args[key]}"
+        if path:
+            return f"path:{path}"
+        if cwd or args.get("cwd"):
+            return f"cwd:{cwd or args.get('cwd')}"
+        return "tool"
 
-    def approve(self, approval_id: str) -> dict:
-        item = self._pending_approvals.get(approval_id)
-        if not item:
-            return {"approved": False, "approval_id": approval_id, "reason": "not_found"}
-        item["approved"] = True
-        item["approved_at"] = utcnow()
-        self._approved_ids.add(approval_id)
-        self._log_policy_decision({
-            "action": item.get("action"),
-            "action_class": item.get("action_class"),
-            "decision": "approved",
+    def _expire_approvals_locked(self) -> None:
+        now = time.monotonic()
+        for item in self._pending_approvals.values():
+            if item.get("status") in ("pending", "approved") and \
+                    now >= float(item.get("_expires_mono") or 0):
+                item["status"] = "expired"
+                item["approved"] = False
+                self._approved_ids.discard(item["approval_id"])
+        self._always_grants = {k: v for k, v in self._always_grants.items()
+                               if v > now}
+
+    def _new_approval_locked(self, *, action, action_class, tool=None,
+                             args=None, fingerprint=None, session_id="default",
+                             reason=None, sensitive=None, path=None,
+                             command=None, argv=None, cwd=None) -> dict:
+        """Cria (ou reaproveita idempotente) pendente vinculado à ação exata."""
+        self._expire_approvals_locked()
+        args = args or {}
+        for item in self._pending_approvals.values():
+            if (item.get("status") == "pending"
+                    and item.get("tenant_id") == self.tenant_id
+                    and item.get("session_id") == session_id
+                    and item.get("tool") == tool
+                    and item.get("action") == action
+                    and item.get("fingerprint") == fingerprint):
+                return item
+        import uuid as _uuid
+        approval_id = "apr-" + _uuid.uuid4().hex[:16]
+        now_dt = datetime.now(timezone.utc)
+        item = {
             "approval_id": approval_id,
-            "reason": "aprovação explícita registrada",
-        })
-        return {"approved": True, "approval_id": approval_id}
+            "action": action,
+            "action_class": action_class,
+            "tool": tool,
+            "args_summary": self._sanitize_audit_value(
+                "args_summary", _args_summary(args)) if args else {},
+            "path": path if path is not None else args.get("path"),
+            "command": self._sanitize_audit_value("command", command)
+                       if command else None,
+            "argv": self._sanitize_audit_value("argv", argv)
+                    if argv else None,
+            "cwd": cwd if cwd is not None else args.get("cwd"),
+            "reason": reason,
+            "sensitive": sensitive,
+            "fingerprint": fingerprint,
+            "tenant_id": self.tenant_id,
+            "session_id": session_id,
+            "target": self._approval_target(tool, args, path=path,
+                                            argv=argv, cwd=cwd),
+            "created_at": now_dt.isoformat(),
+            "expires_at": (now_dt + timedelta(
+                seconds=self.approval_ttl_seconds)).isoformat(),
+            "_expires_mono": time.monotonic() + self.approval_ttl_seconds,
+            "status": "pending",
+            "approved": False,
+            "consumed": False,
+        }
+        self._pending_approvals[approval_id] = item
+        return item
+
+    @staticmethod
+    def _public_approval(item: dict) -> dict:
+        return {k: v for k, v in item.items() if not k.startswith("_")}
+
+    def pending_approvals(self) -> list[dict]:
+        with self._approval_lock:
+            self._expire_approvals_locked()
+            return [self._public_approval(v)
+                    for v in self._pending_approvals.values()
+                    if v.get("status") == "pending"]
+
+    def approve(self, approval_id: str, *, always_allow: bool = False) -> dict:
+        with self._approval_lock:
+            self._expire_approvals_locked()
+            item = self._pending_approvals.get(approval_id)
+            if not item or item.get("tenant_id") != self.tenant_id:
+                return {"approved": False, "approval_id": approval_id,
+                        "reason": "not_found"}
+            status = item.get("status")
+            if status != "pending":
+                return {"approved": False, "approval_id": approval_id,
+                        "reason": status or "not_pending"}
+            item["status"] = "approved"
+            item["approved"] = True
+            item["approved_at"] = utcnow()
+            self._approved_ids.add(approval_id)
+            grant = False
+            if always_allow and str(item.get("action_class")) != "C":
+                key = (self.tenant_id, item.get("session_id"),
+                       item.get("tool") or item.get("action"),
+                       item.get("target"))
+                self._always_grants[key] = (time.monotonic()
+                                            + self.approval_ttl_seconds)
+                grant = True
+            self._log_policy_decision({
+                "action": item.get("action"),
+                "action_class": item.get("action_class"),
+                "decision": "approved",
+                "approval_id": approval_id,
+                "always_allow_granular": grant,
+                "reason": "aprovação explícita registrada",
+            })
+            return {"approved": True, "approval_id": approval_id,
+                    "always_allow_granular": grant}
+
+    def reject(self, approval_id: str) -> dict:
+        with self._approval_lock:
+            self._expire_approvals_locked()
+            item = self._pending_approvals.get(approval_id)
+            if not item or item.get("tenant_id") != self.tenant_id:
+                return {"rejected": False, "approval_id": approval_id,
+                        "reason": "not_found"}
+            if item.get("status") != "pending":
+                return {"rejected": False, "approval_id": approval_id,
+                        "reason": item.get("status") or "not_pending"}
+            item["status"] = "rejected"
+            item["approved"] = False
+            item["rejected_at"] = utcnow()
+            self._approved_ids.discard(approval_id)
+            self._log_policy_decision({
+                "action": item.get("action"),
+                "action_class": item.get("action_class"),
+                "decision": "rejected",
+                "approval_id": approval_id,
+                "reason": "rejeição explícita registrada",
+            })
+            return {"rejected": True, "approval_id": approval_id}
+
+    def _consume_approval(self, approval_id: str | None, *, tool=None,
+                          action=None, fingerprint=None,
+                          session_id="default") -> tuple[bool, str]:
+        """Consome atomicamente se tenant+sessão+ferramenta+fingerprint
+        conferirem. Qualquer divergência: zero efeito, sem consumir."""
+        if not approval_id:
+            return False, "missing"
+        with self._approval_lock:
+            self._expire_approvals_locked()
+            item = self._pending_approvals.get(approval_id)
+            if not item or item.get("tenant_id") != self.tenant_id:
+                return False, "not_found"
+            if item.get("status") != "approved":
+                return False, str(item.get("status") or "not_approved")
+            if item.get("session_id") != session_id:
+                return False, "cross_session"
+            if tool is not None and item.get("tool") != tool:
+                return False, "tool_mismatch"
+            if action is not None and item.get("action") != action:
+                return False, "action_mismatch"
+            if fingerprint is not None and item.get("fingerprint") != fingerprint:
+                return False, "approval_invalidated"
+            item["status"] = "consumed"
+            item["consumed"] = True
+            item["approved"] = False
+            self._approved_ids.discard(approval_id)
+            return True, "consumed"
+
+    def _has_always_grant(self, *, tool, target, session_id,
+                          action_class) -> bool:
+        if str(action_class) == "C":
+            return False
+        with self._approval_lock:
+            self._expire_approvals_locked()
+            key = (self.tenant_id, session_id, tool, target)
+            return key in self._always_grants
 
     def _make_tool_approver(self, session_id: str):
         def approver(req: dict) -> dict:
-            import uuid as _uuid
-            # Reuse an existing approved matching approval (same tool+fingerprint)
             fp = req.get("fingerprint")
-            for aid, item in self._pending_approvals.items():
-                if not item.get("approved"):
-                    continue
-                if item.get("consumed"):
-                    continue
-                if item.get("tool") == req.get("tool") and item.get("fingerprint") == fp:
-                    item["consumed"] = True
+            args = req.get("args") or {}
+            target = self._approval_target(
+                req.get("tool"), args, path=req.get("path"),
+                argv=req.get("argv"), cwd=req.get("cwd"))
+            # [s] granular prévio (mesma ferramenta+alvo, nunca C)
+            if self._has_always_grant(
+                    tool=req.get("tool"), target=target,
+                    session_id=session_id,
+                    action_class=req.get("action_class")):
+                return {"approved": True, "approval_id": "always-granular"}
+            # Reaproveita aprovação concedida idêntica consumindo-a uma vez.
+            with self._approval_lock:
+                candidates = [aid for aid, item in
+                              self._pending_approvals.items()
+                              if item.get("status") == "approved"
+                              and item.get("tool") == req.get("tool")
+                              and item.get("fingerprint") == fp
+                              and item.get("session_id") == session_id]
+            for aid in candidates:
+                ok, _ = self._consume_approval(
+                    aid, tool=req.get("tool"), fingerprint=fp,
+                    session_id=session_id)
+                if ok:
                     return {"approved": True, "approval_id": aid}
-            approval_id = "apr-" + _uuid.uuid4().hex[:10]
-            pending = {
-                "approval_id": approval_id,
-                "action": req.get("tool"),
-                "action_class": req.get("action_class"),
-                "tool": req.get("tool"),
-                "args_summary": self._sanitize_audit_value("args_summary", req.get("args_summary") or {}),
-                "path": req.get("path"),
-                "command": self._sanitize_audit_value("command", req.get("command")) if req.get("command") else None,
-                "argv": self._sanitize_audit_value("argv", req.get("argv")) if req.get("argv") else None,
-                "cwd": req.get("cwd"),
-                "reason": req.get("reason"),
-                "sensitive": req.get("sensitive"),
-                "fingerprint": req.get("fingerprint"),
-                "session_id": session_id,
-                "created_at": utcnow(),
-                "approved": False,
-            }
-            self._pending_approvals[approval_id] = pending
+            with self._approval_lock:
+                pending = self._new_approval_locked(
+                    action=req.get("tool"),
+                    action_class=req.get("action_class"),
+                    tool=req.get("tool"), args=args, fingerprint=fp,
+                    session_id=session_id, reason=req.get("reason"),
+                    sensitive=req.get("sensitive"), path=req.get("path"),
+                    command=req.get("command"), argv=req.get("argv"),
+                    cwd=req.get("cwd"))
+                approval_id = pending["approval_id"]
             self._log_policy_decision({
                 "action": req.get("tool"),
                 "action_class": req.get("action_class"),
@@ -230,6 +416,10 @@ class AgentDaemon:
         message = message.strip()
         if not message:
             return "Mensagem vazia."
+        # Reenvio idêntico já processado com esta aprovação: mesma resposta,
+        # sem duplicar mensagem nem efeito.
+        if approved_id and approved_id in self._approved_chat_replies:
+            return self._approved_chat_replies[approved_id]
         exceeded = self.quota_exceeded("chat_request")
         if exceeded is not None:
             raise exceeded
@@ -246,6 +436,8 @@ class AgentDaemon:
             except (BrainUnavailable, CommandDenied) as exc:
                 reply = f"Não consegui concluir: {exc}"
             session.append("assistant", reply)
+            if approved_id:
+                self._approved_chat_replies[approved_id] = reply
             return reply
         finally:
             if record_usage:
@@ -254,26 +446,27 @@ class AgentDaemon:
                                   ok=True, endpoint="chat")
 
     def _dispatch(self, message: str, session: Session, approved_id: str | None = None) -> str:
-        approved = bool(approved_id and approved_id in self._approved_ids)
+        # Fingerprint da mensagem/ação exata: aprovação de outra ação,
+        # sessão ou com comando trocado não vale (zero efeito).
+        msg_fp = {"action": self._classify_message(message).action,
+                  "message_hash": hashlib.sha256(message.encode()).hexdigest()}
+        decision0 = self._classify_message(message)
+        approved = False
+        if approved_id and decision0.requires_approval:
+            approved, _why = self._consume_approval(
+                approved_id, action=decision0.action, fingerprint=msg_fp,
+                session_id=session.session_id)
         decision = self._classify_message(message, approved=approved)
 
         if decision.requires_approval and not decision.allowed:
-            import uuid as _uuid
-            approval_id = "apr-" + _uuid.uuid4().hex[:10]
-            pending = {
-                "approval_id": approval_id,
-                "action": decision.action,
-                "action_class": decision.action_class.value,
-                "command": decision.command,
-                "reason": decision.reason,
-                "session_id": session.session_id,
-                "created_at": utcnow(),
-                "approved": False,
-            }
-            # persiste versão sanitizada (não vaza comando bruto em memória/log)
-            safe_pending = dict(pending)
-            safe_pending["command"] = self._sanitize_audit_value("command", pending.get("command"))
-            self._pending_approvals[approval_id] = safe_pending
+            with self._approval_lock:
+                pending = self._new_approval_locked(
+                    action=decision.action,
+                    action_class=decision.action_class.value,
+                    args={"command": decision.command},
+                    fingerprint=msg_fp, session_id=session.session_id,
+                    reason=decision.reason, command=decision.command)
+                approval_id = pending["approval_id"]
             self._log_policy_decision({
                 **self._sanitize_audit_record(decision.to_record()),
                 "decision": "blocked",
@@ -336,7 +529,7 @@ class AgentDaemon:
             raise QuotaExceeded.from_dict(result.output or {})
 
         # Se houve aprovação pendente, retornar ação exata
-        pending = [p for p in self._pending_approvals.values() if p.get("session_id") == session.session_id and not p.get("approved")]
+        pending = [p for p in self.pending_approvals() if p.get("session_id") == session.session_id]
         if pending and result.status in ("blocked", "incomplete"):
             last = pending[-1]
             return (
@@ -363,20 +556,22 @@ class AgentDaemon:
                       title: str | None = None, approved_id: str | None = None,
                       session_id: str = "default") -> dict:
         """Delega tarefa a um subagente OpenCode via API local, com gate/contrato/eventos."""
-        approved = bool(approved_id and approved_id in self._approved_ids)
+        deleg_fp = {"action": "delegation",
+                    "task_hash": hashlib.sha256(
+                        f"{task}\0{base_url}".encode()).hexdigest()}
+        approved = False
+        if approved_id:
+            approved, _why = self._consume_approval(
+                approved_id, action="delegation", fingerprint=deleg_fp,
+                session_id=session_id)
         decision = self.policy.evaluate("delegation", detail="subagent_delegation", approved=approved)
         if decision.requires_approval and not decision.allowed:
-            import uuid as _uuid
-            approval_id = "apr-" + _uuid.uuid4().hex[:10]
-            self._pending_approvals[approval_id] = {
-                "approval_id": approval_id,
-                "action": decision.action,
-                "action_class": decision.action_class.value,
-                "reason": decision.reason,
-                "session_id": session_id,
-                "created_at": utcnow(),
-                "approved": False,
-            }
+            with self._approval_lock:
+                approval_id = self._new_approval_locked(
+                    action=decision.action,
+                    action_class=decision.action_class.value,
+                    fingerprint=deleg_fp, session_id=session_id,
+                    reason=decision.reason)["approval_id"]
             self._log_policy_decision({
                 **decision.to_record(),
                 "decision": "blocked",
@@ -508,31 +703,39 @@ class AgentDaemon:
                         pass
 
         fingerprint = _approval_fingerprint(name, args, ctx)
-        approved = bool(approved_id and approved_id in self._approved_ids)
+        target = self._approval_target(name, args)
+        approved = False
+        approval_error = None
+        if approved_id:
+            approved, approval_error = self._consume_approval(
+                approved_id, tool=name, fingerprint=fingerprint,
+                session_id=session_id)
+            if not approved:
+                # id inválido/replay/trocado/expirado/rejeitado: zero efeito
+                try:
+                    self.event_log.append("tool_call", {"tool": name, "action_class": spec.action_class, "ok": False, "error_code": "approval_invalidated", "approval_id": approved_id, "session_id": session_id})
+                except Exception:
+                    pass
+                return {"ok": False, "error_code": "approval_invalidated",
+                        "message": f"aprovação inválida ({approval_error}): nenhuma ação executada",
+                        "details": {"tool": name, "approval_id": approved_id,
+                                    "reason": approval_error}}
+        if not approved and self._has_always_grant(
+                tool=name, target=target, session_id=session_id,
+                action_class=spec.action_class):
+            approved = True
         decision = evaluate_tool_call(name, spec.action_class, self.tool_mode, sensitive=sensitive, approved=approved)
 
         if decision.requires_approval and not decision.allowed:
-            # cria pending approval real
-            import uuid as _uuid
-            approval_id = "apr-" + _uuid.uuid4().hex[:10]
-            pending = {
-                "approval_id": approval_id,
-                "action": name,
-                "action_class": spec.action_class,
-                "tool": name,
-                "args_summary": _args_summary(args),
-                "path": args.get("path"),
-                "command": self._sanitize_audit_value("command", args.get("command")) if args.get("command") else None,
-                "argv": self._sanitize_audit_value("argv", args.get("argv")) if args.get("argv") else None,
-                "cwd": args.get("cwd"),
-                "reason": decision.reason,
-                "sensitive": sensitive,
-                "fingerprint": fingerprint,
-                "session_id": session_id,
-                "created_at": utcnow(),
-                "approved": False,
-            }
-            self._pending_approvals[approval_id] = pending
+            with self._approval_lock:
+                pending = self._new_approval_locked(
+                    action=name, action_class=spec.action_class, tool=name,
+                    args=args, fingerprint=fingerprint,
+                    session_id=session_id, reason=decision.reason,
+                    sensitive=sensitive, path=args.get("path"),
+                    command=args.get("command"), argv=args.get("argv"),
+                    cwd=args.get("cwd"))
+                approval_id = pending["approval_id"]
             self._log_policy_decision({
                 "action": name,
                 "action_class": spec.action_class,
@@ -555,17 +758,6 @@ class AgentDaemon:
                 pass
             return {"ok": False, "error_code": "policy_denied", "message": decision.reason,
                     "details": {"tool": name, "action_class": spec.action_class}}
-
-        # aprovação concedida: revalida fingerprint antes de executar
-        if approved:
-            item = self._pending_approvals.get(approved_id)
-            if item and item.get("fingerprint") and item.get("fingerprint") != fingerprint:
-                try:
-                    self.event_log.append("tool_call", {"tool": name, "action_class": spec.action_class, "ok": False, "error_code": "approval_invalidated", "approval_id": approved_id, "session_id": session_id})
-                except Exception:
-                    pass
-                return {"ok": False, "error_code": "approval_invalidated", "message": "aprovação invalidada: alvo mudou entre aprovação e execução",
-                        "details": {"tool": name, "approval_id": approved_id}}
 
         # execução
         exec_ctx = ctx
@@ -932,14 +1124,32 @@ def make_server(daemon: AgentDaemon | None = None, host: str = "127.0.0.1",
                                           "message": str(exc), "details": {}})
                 return
 
-            if path == "/api/approvals/approve":
+            if path in ("/api/approvals/approve", "/api/approvals/reject"):
                 approval_id = str(payload.get("approval_id") or "")
                 if not approval_id:
                     self._send_json(400, {"ok": False, "error_code": "invalid_args",
                                           "message": "approval_id é obrigatório", "details": {}})
                     return
-                result = active.approve(approval_id)
-                self._send_json(200, {"ok": bool(result.get("approved")), "data": result})
+                if path.endswith("/approve"):
+                    result = active.approve(
+                        approval_id,
+                        always_allow=bool(payload.get("always_allow")))
+                    ok = bool(result.get("approved"))
+                else:
+                    result = active.reject(approval_id)
+                    ok = bool(result.get("rejected"))
+                if ok:
+                    self._send_json(200, {"ok": True, "data": result})
+                elif result.get("reason") == "not_found":
+                    self._send_json(404, {"ok": False,
+                                          "error_code": "approval_not_found",
+                                          "message": "aprovação não encontrada",
+                                          "details": result})
+                else:
+                    self._send_json(409, {"ok": False,
+                                          "error_code": "approval_conflict",
+                                          "message": f"aprovação em estado {result.get('reason')}",
+                                          "details": result})
                 return
 
             self._send_json(404, {"ok": False, "error_code": "not_found",

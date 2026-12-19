@@ -12,7 +12,8 @@ from typing import Any, TextIO
 from . import terminal_ui
 from .core import init_home
 from .daemon import AgentDaemon, SecurityError, background, serve
-from .model import MockBrain, OpenCodeBrain, doctor
+from .model import (BrainQuotaExhausted, BrainTimeout,
+                    BrainUnavailable, MockBrain, OpenCodeBrain, doctor)
 from .quotas import QuotaExceeded
 from .repl import run_repl
 from .tenants import TenantConfigError, TenantManager, sha256_text
@@ -171,14 +172,15 @@ def _server_state() -> tuple[str, str]:
 def _make_interactive_approver(colors: terminal_ui.Colors,
                                spinner: terminal_ui.Spinner | None = None):
     """Aprovador interativo ligado ao approver real do ToolLoop (A/B/C intactos)."""
-    always_allowed: set[str] = set()
+    from .repl import AlwaysGranular
+    always = AlwaysGranular()
     counter = {"n": 0}
 
     def approver(req: dict[str, Any]) -> dict[str, Any]:
         tool = str(req.get("tool") or req.get("action") or "desconhecida")
         counter["n"] += 1
         approval_id = f"cli-{counter['n']:04d}"
-        if tool in always_allowed:
+        if always.allows(req):
             return {"approved": True, "approval_id": f"{approval_id}-always"}
         if spinner is not None:
             spinner.pause()
@@ -188,7 +190,7 @@ def _make_interactive_approver(colors: terminal_ui.Colors,
             if spinner is not None:
                 spinner.resume()
         if choice == "s":
-            always_allowed.add(tool)
+            always.remember(req)  # granular; classe C nunca memoriza
             return {"approved": True, "approval_id": f"{approval_id}-always"}
         if choice == "a":
             return {"approved": True, "approval_id": approval_id}
@@ -203,7 +205,8 @@ def _handle_pending_chat(daemon, args, colors: terminal_ui.Colors,
     """Fluxo interativo de aprovação para chat: aprova/rejeita via daemon real."""
     reply = initial_reply
     processed: set[str] = set()
-    always_allowed: set[str] = set()
+    from .repl import AlwaysGranular
+    always = AlwaysGranular()
     for _ in range(6):
         pending_fn = getattr(daemon, "pending_approvals", None)
         if not callable(pending_fn):
@@ -218,18 +221,24 @@ def _handle_pending_chat(daemon, args, colors: terminal_ui.Colors,
         item = pending[-1]
         approval_id = item.get("approval_id")
         tool = str(item.get("tool") or item.get("action") or "desconhecida")
-        if tool in always_allowed:
+        if always.allows(item):
             choice = "s"
         else:
             choice = terminal_ui.ask_approval(item, colors=colors, output=sys.stdout)
         processed.add(str(approval_id))
         if choice not in ("a", "s"):
+            reject_fn = getattr(daemon, "reject", None)
+            if callable(reject_fn):
+                try:
+                    reject_fn(approval_id)
+                except Exception:
+                    pass
             return reply + "\nAção rejeitada: nenhum efeito colateral foi executado."
-        if choice == "s":
-            always_allowed.add(tool)
         approve_fn = getattr(daemon, "approve", None)
         if callable(approve_fn):
             try:
+                approve_fn(approval_id, always_allow=(choice == "s"))
+            except TypeError:
                 approve_fn(approval_id)
             except Exception:
                 pass
@@ -361,6 +370,9 @@ def main(argv: list[str] | None = None) -> int:
         except QuotaExceeded as exc:
             print(f"erro de cota: {exc}", file=sys.stderr)
             return 2
+        except BrainUnavailable as exc:
+            print(f"cérebro indisponível: {exc}", file=sys.stderr)
+            return 2
         if interactive:
             print(terminal_ui.render_footer(colors=colors))
     elif args.command == "status":
@@ -410,8 +422,33 @@ def main(argv: list[str] | None = None) -> int:
         }
         if approver is not None:
             kwargs["approver"] = approver
-        with spinner:
-            result = daemon.run_tool_task(args.message, **kwargs)
+        try:
+            with spinner:
+                result = daemon.run_tool_task(args.message, **kwargs)
+        except BrainQuotaExhausted as exc:
+            print(json.dumps({
+                "status": "blocked", "reason": "brain_quota_exhausted",
+                "owner": "brain", "submitted": False, "iterations": 0,
+                "summary": f"bloqueado (brain_quota_exhausted); {exc}",
+                "output": {"error_code": "brain_quota_exhausted"},
+            }, ensure_ascii=False, indent=2))
+            return 2
+        except BrainTimeout as exc:
+            print(json.dumps({
+                "status": "blocked", "reason": "brain_timeout",
+                "owner": "brain", "submitted": False, "iterations": 0,
+                "summary": f"bloqueado (brain_timeout); {exc}",
+                "output": {"error_code": "brain_timeout"},
+            }, ensure_ascii=False, indent=2))
+            return 2
+        except BrainUnavailable as exc:
+            print(json.dumps({
+                "status": "blocked", "reason": "brain_unavailable",
+                "owner": "brain", "submitted": False, "iterations": 0,
+                "summary": f"bloqueado (brain_unavailable); {exc}",
+                "output": {"error_code": "brain_unavailable"},
+            }, ensure_ascii=False, indent=2))
+            return 2
         print(json.dumps(result, ensure_ascii=False, indent=2))
         if interactive:
             print(terminal_ui.render_footer(colors=colors))
