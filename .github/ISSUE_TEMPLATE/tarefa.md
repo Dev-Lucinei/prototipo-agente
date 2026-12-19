@@ -7,6 +7,9 @@ assignees: ""
 ---
 
 <!-- Título: [tipo] Escopo: ação, máx. 80 caracteres. Objetivo é resultado verificável, não atividade. -->
+<!-- Tipos válidos do board (prefixo do título = Type): decisao, tarefa, proposta, investigacao, revisao, estudo. Ideia futura: título começa com [draft], aviso de draft no corpo, sem label gate:aguardando-decisao, fora de fila de execução.
+     Título bom: [tarefa] Curso_Python: corrigir 9 defeitos do python-avancado
+     Título ruim: [TAMAKOSHI] coisas para fazer depois (autor não é tipo; ação vaga; sem escopo) -->
 <!-- Codinomes: [TAMAKOSHI] [REMOTO] [LOCAL] [LUCINEI] [MUSE] — assinar título/corpo/comentários. -->
 <!-- Não colar segredos, tokens, credenciais ou logs sensíveis. -->
 
@@ -14,6 +17,7 @@ assignees: ""
 <!-- 2-5 linhas: objeto, estado atual insuficiente, gatilho. Links: PRs, issues, board, documentos. -->
 
 ## Objetivo
+<!-- EXEMPLO preenchido (apagar ao usar): Objetivo bom: "Cobertura do Curso_Python de 74% para >=90%, só com testes novos em projects/testes/**". Objetivo ruim: "melhorar os testes" (sem número, sem escopo, não verificável). Aceite exemplo: 1. pytest --cov exit 0 e total >=90% na tabela do relatório. -->
 <!-- Uma frase verificável. -->
 
 ## Escopo

@@ -7,6 +7,9 @@ assignees: ""
 ---
 
 <!-- Título: [tipo] Escopo: ação, máx. 80 caracteres, sem ponto final/emoji. Descrição autossuficiente: leitor externo decide sem abrir chat. -->
+<!-- Tipos válidos do board (prefixo do título = Type): decisao, tarefa, proposta, investigacao, revisao, estudo. Ideia futura: título começa com [draft], aviso de draft no corpo, sem label gate:aguardando-decisao, fora de fila de execução.
+     Título bom: [tarefa] Curso_Python: corrigir 9 defeitos do python-avancado
+     Título ruim: [TAMAKOSHI] coisas para fazer depois (autor não é tipo; ação vaga; sem escopo) -->
 <!-- Codinomes: [TAMAKOSHI] [REMOTO] [LOCAL] [LUCINEI] [MUSE] — assinar título/corpo/comentários. -->
 <!-- Não colar segredos, tokens, credenciais ou logs sensíveis. -->
 
@@ -17,6 +20,7 @@ assignees: ""
 <!-- Uma pergunta binária ou de escolha, uma frase. -->
 
 ## Opções
+<!-- EXEMPLO preenchido (apagar ao usar): Opção A — Fila de contratos primeiro / Ação: [REMOTO] consome contratos já aprovados ao ficar ocioso / Consequência: despacho manual cai; gate preservado porque só contrato aprovado entra / Custo: 1 sessão de implementação + auditoria / Risco: baixo — fila vazia não executa nada. Consequência de não decidir: despacho manual continua, ~3 cobranças de estado por tarefa longa. Prazo: 2026-12-25. -->
 #### Opção A — <nome curto>
 - **Ação:**
 - **Consequência:**

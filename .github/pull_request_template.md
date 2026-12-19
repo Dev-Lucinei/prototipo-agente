@@ -15,6 +15,11 @@
 - Arquivos alterados (conferir contra a allowlist do contrato):
 
 ## Verificação
+<!-- EXEMPLO preenchido (apagar ao usar):
+- [x] Testes: .venv/bin/python -m pytest projects/testes -q — 502 passed, 0 failed, 33 skipped (meta-exercícios needs_verification), exit 0
+- [x] Cobertura: .venv/bin/python -m pytest --cov=projects -q — 93% (4858 statements, 346 missing), mínimo 90%
+- [x] Lint: python scripts/lint.py — exit 0
+Repo só de docs: escrever "Testes/Cobertura: não se aplica — repo sem código executável; verificação foi releitura do diff e links conferidos", nunca deixar vazio nem só "N/A". -->
 <!-- Comandos executados, exit codes, contagens E nomes de falhos/skipped. "Testes passam" sem número não é evidência. -->
 - [ ] Testes: <comando> — <resultado: N passed, M failed (nomes), K skipped (nomes), exit code>
 - [ ] Lint/typecheck: <comando> — <resultado>
