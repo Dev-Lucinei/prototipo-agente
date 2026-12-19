@@ -109,7 +109,8 @@ def render_footer(*, colors: Colors | None = None) -> str:
     """Rodapé de atalhos dos modos interativos."""
     c = colors or Colors(False)
     return c.paint(
-        "Atalhos: [a]provar  [r]ejeitar  [s]empre permitir  ·  /help comandos  ·  Ctrl+C sair",
+        "Atalhos: [a]provar  [r]ejeitar  [s]empre permitir  ·  /help comandos  ·  "
+        "↑↓ histórico  ·  Ctrl+C/Ctrl+D sair",
         "sage",
     )
 
@@ -121,10 +122,14 @@ def render_slash_help(*, colors: Colors | None = None) -> str:
         c.bold(c.paint("Kodama CLI — comandos", "cream")),
         f"  {c.paint('/help', 'moss')}             mostra esta ajuda",
         f"  {c.paint('/status', 'moss')}           mostra o estado do agente",
+        f"  {c.paint('/ferramentas', 'moss')}      lista as ferramentas e classes A/B/C",
+        f"  {c.paint('/tarefa <texto>', 'moss')}    executa tarefa com ferramentas (aprovação [a]/[r]/[s])",
         f"  {c.paint('/lembrar <texto>', 'moss')}   guarda nota na memória diária",
         f"  {c.paint('/memoria <termo>', 'moss')}   busca na memória",
         f"  {c.paint('/shell <cmd>', 'moss')}       executa comando permitido (requer --allow-shell)",
-        "  No tool-task, descreva a tarefa; aprovações usam [a]/[r]/[s].",
+        f"  {c.paint('/nova', 'moss')}             começa uma nova sessão",
+        f"  {c.paint('/sair', 'moss')}             sai do modo interativo (Ctrl+C/Ctrl+D também)",
+        "  Sem comando de barra, a mensagem é conversa na sessão atual.",
     ]
     return "\n".join(lines)
 

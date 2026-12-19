@@ -14,6 +14,7 @@ from .core import init_home
 from .daemon import AgentDaemon, SecurityError, background, serve
 from .model import MockBrain, OpenCodeBrain, doctor
 from .quotas import QuotaExceeded
+from .repl import run_repl
 from .tenants import TenantConfigError, TenantManager, sha256_text
 
 DEFAULT_HOME = Path(__file__).resolve().parent.parent / "home"
@@ -45,9 +46,11 @@ def _configure_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParse
     return parser
 
 
-def _subparser(sub, name: str, help_text: str) -> argparse.ArgumentParser:
+def _subparser(sub, name: str, help_text: str,
+               aliases: list[str] | None = None) -> argparse.ArgumentParser:
     parser = sub.add_parser(
         name,
+        aliases=aliases or [],
         help=help_text,
         description=help_text,
         add_help=False,
@@ -69,6 +72,8 @@ def build_parser(default_home: str) -> argparse.ArgumentParser:
         ),
         epilog=(
             "Exemplos:\n"
+            "  kodama                      (terminal interativo: abre o modo interativo)\n"
+            "  kodama repl                 (modo interativo explícito)\n"
             "  kodama --home ~/kodama --brain mock chat \"olá\"\n"
             "  kodama --brain mock tool-task \"WRITE_FILE path=a.txt content=ok\"\n"
             "  kodama status\n"
@@ -93,7 +98,7 @@ def build_parser(default_home: str) -> argparse.ArgumentParser:
                         default="approve-writes",
                         help="modo de permissão das ferramentas (padrão: approve-writes)")
 
-    sub = parser.add_subparsers(dest="command", required=True, title="comandos",
+    sub = parser.add_subparsers(dest="command", required=False, title="comandos",
                                 metavar="<comando>")
     init_parser = _subparser(
         sub, "init", "cria a casa do agente (e copia template opcional)")
@@ -111,6 +116,12 @@ def build_parser(default_home: str) -> argparse.ArgumentParser:
     bg_parser = _subparser(sub, "background",
                            "roda heartbeat periódico (container daemon)")
     bg_parser.add_argument("--interval", type=int, default=60)
+    repl_parser = _subparser(
+        sub, "repl", "modo interativo (conversa contínua no terminal)",
+        aliases=["interactive"])
+    repl_parser.add_argument("--session", default="default")
+    repl_parser.add_argument("--max-iterations", type=int, default=8)
+    repl_parser.add_argument("--tool-timeout", type=int, default=30)
     chat_parser = _subparser(sub, "chat",
                              "envia uma mensagem e imprime a resposta")
     chat_parser.add_argument("message")
@@ -239,7 +250,27 @@ def main(argv: list[str] | None = None) -> int:
     # Nomes documentados usam hífen; internamente o enum usa underscore.
     args.tool_mode = args.tool_mode.replace("-", "_")
 
-    interactive = _stream_is_tty(sys.stdout)
+    if args.command == "interactive":
+        args.command = "repl"
+    stdin_tty = _stream_is_tty(sys.stdin)
+    stdout_tty = _stream_is_tty(sys.stdout)
+    if args.command is None:
+        if stdin_tty and stdout_tty:
+            # `kodama` sem argumentos num terminal abre o modo interativo.
+            args.command = "repl"
+            args.session = "default"
+            args.max_iterations = 8
+            args.tool_timeout = 30
+        else:
+            parser.print_help()
+            return 0
+    if args.command == "repl" and not (stdin_tty and stdout_tty):
+        print("erro: o modo interativo requer um terminal (TTY) em "
+              "stdin e stdout; use `kodama chat \"mensagem\"` em scripts.",
+              file=sys.stderr)
+        return 2
+
+    interactive = stdout_tty
     colors = terminal_ui.Colors.detect(
         sys.stdout, no_color=bool(getattr(args, "no_color", False)))
     spinner_enabled = interactive and _stream_is_tty(sys.stderr)
@@ -291,7 +322,17 @@ def main(argv: list[str] | None = None) -> int:
         init_home(home, template=env_template)
     daemon = AgentDaemon(home, brain=brain, allow_shell=args.allow_shell, tool_mode=args.tool_mode)
 
-    if args.command == "serve":
+    if args.command == "repl":
+        server_state, server_addr = _server_state()
+        brain_name = getattr(getattr(daemon, "brain", None), "name", args.brain)
+        return run_repl(
+            daemon, colors=colors, spinner=spinner,
+            session_id=args.session, mode=args.tool_mode,
+            brain_name=brain_name, server=server_state,
+            server_addr=server_addr,
+            max_iterations=args.max_iterations,
+            tool_timeout=args.tool_timeout)
+    elif args.command == "serve":
         try:
             serve(daemon, host=args.host, port=args.port)
         except SecurityError as exc:
