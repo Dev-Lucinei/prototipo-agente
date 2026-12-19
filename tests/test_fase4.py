@@ -12,7 +12,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from prototype_agent.model import BrainUnavailable, OpenCodeBrain
+from prototype_agent.model import BrainQuotaExhausted, BrainUnavailable, OpenCodeBrain
 
 
 FAKE = """#!/usr/bin/env python3
@@ -40,14 +40,15 @@ def make_fake(directory: Path) -> Path:
 
 
 class Phase4Tests(unittest.TestCase):
-    def test_falls_back_when_first_model_hits_free_limit(self):
+    def test_free_limit_fails_fast_without_rotation(self):
+        # Fase 1: cota é da conta; rotacionar modelo não resolve.
         with tempfile.TemporaryDirectory() as tmp:
             brain = OpenCodeBrain(
                 Path(tmp), binary=str(make_fake(Path(tmp))),
                 models=["opencode/limitado-free", "opencode/bom-free"])
-            answer = brain.complete(
-                "ctx", [{"role": "user", "content": "oi"}], "Kodama")
-            self.assertEqual(answer, "respondeu opencode/bom-free")
+            with self.assertRaises(BrainQuotaExhausted):
+                brain.complete(
+                    "ctx", [{"role": "user", "content": "oi"}], "Kodama")
 
     def test_falls_back_when_first_model_times_out(self):
         with tempfile.TemporaryDirectory() as tmp:

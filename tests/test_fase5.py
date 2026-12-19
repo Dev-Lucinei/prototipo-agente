@@ -52,7 +52,7 @@ class Phase5Tests(unittest.TestCase):
             home = Path(tmp)
             brain = OpenCodeBrain(
                 home, binary=str(make_fake(home)),
-                models=["opencode/limitado-free", "opencode/bom-free"])
+                models=["opencode/travado-free", "opencode/bom-free"], timeout=1)
             answer = brain.complete(
                 "contexto-secreto",
                 [{"role": "user", "content": "mensagem-secreta"}],
@@ -60,9 +60,10 @@ class Phase5Tests(unittest.TestCase):
             self.assertEqual(answer, "respondeu opencode/bom-free")
             entries = read_log(home)
             self.assertEqual([e["outcome"] for e in entries],
-                             ["error", "success"])
+                             ["started", "timeout", "started", "success"])
             self.assertEqual([e["model"] for e in entries],
-                             ["opencode/limitado-free", "opencode/bom-free"])
+                             ["opencode/travado-free", "opencode/travado-free",
+                              "opencode/bom-free", "opencode/bom-free"])
             self.assertTrue(all(e["session_key"] == "sessao-1"
                                 for e in entries))
             self.assertTrue(all(isinstance(e["duration_ms"], int)
@@ -83,25 +84,25 @@ class Phase5Tests(unittest.TestCase):
                 brain.complete("ctx", [{"role": "user", "content": "oi"}],
                                "Kodama")
             entries = read_log(home)
-            self.assertEqual(len(entries), 1)
-            self.assertEqual(entries[0]["outcome"], "timeout")
+            self.assertEqual([e["outcome"] for e in entries],
+                             ["started", "timeout"])
 
     def test_audit_summary_counts_attempts_by_model_and_outcome(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
             brain = OpenCodeBrain(
                 home, binary=str(make_fake(home)),
-                models=["opencode/limitado-free", "opencode/bom-free"])
+                models=["opencode/travado-free", "opencode/bom-free"], timeout=1)
             brain.complete("ctx", [{"role": "user", "content": "oi"}],
                            "Kodama")
             summary = brain.audit_summary()
             self.assertEqual(summary["attempts"], 2)
             self.assertEqual(summary["by_outcome"],
-                             {"error": 1, "success": 1})
+                             {"timeout": 1, "success": 1})
             self.assertEqual(
                 summary["by_model"]["opencode/bom-free"]["success"], 1)
             self.assertEqual(
-                summary["by_model"]["opencode/limitado-free"]["error"], 1)
+                summary["by_model"]["opencode/travado-free"]["timeout"], 1)
 
     def test_audit_summary_empty_without_log(self):
         with tempfile.TemporaryDirectory() as tmp:

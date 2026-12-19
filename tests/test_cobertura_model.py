@@ -184,10 +184,10 @@ class NextToolResponseTests(unittest.TestCase):
                                   models=["m-limit-free", "m-ok"])
             calls = []
 
-            def fake_run(prompt, model=None, session_key="tool-loop"):
+            def fake_run(prompt, model=None, session_key="tool-loop", attempt_timeout=None):
                 calls.append(model)
                 if model == "m-limit-free":
-                    raise BrainUnavailable("free usage limit reached")
+                    raise BrainUnavailable("connection reset")
                 return '{"tool_calls": []}'
 
             with mock.patch.object(brain, "_run_text_prompt", side_effect=fake_run):
@@ -195,7 +195,7 @@ class NextToolResponseTests(unittest.TestCase):
             self.assertEqual(calls, ["m-limit-free", "m-ok"])
             self.assertIn("tool_calls", result["content"])
             summary = brain.audit_summary()
-            self.assertEqual(summary["by_outcome"].get("free_limit"), 1)
+            self.assertEqual(summary["by_outcome"].get("error"), 1)
             self.assertEqual(summary["by_outcome"].get("success"), 1)
 
     def test_all_models_failing_raises_last_error(self):
@@ -234,19 +234,20 @@ class RunTextPromptTests(unittest.TestCase):
     def test_timeout_and_error_and_exit_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
             brain = OpenCodeBrain(Path(tmp), binary="opencode", timeout=2)
-            with mock.patch("prototype_agent.model.subprocess.run",
-                            side_effect=subprocess.TimeoutExpired("opencode", 2)):
+            from prototype_agent.model import BrainTimeout
+            with mock.patch("prototype_agent.model._run_process",
+                            side_effect=BrainTimeout("cérebro não respondeu em 2s")):
                 with self.assertRaisesRegex(BrainUnavailable, "não respondeu"):
                     brain._run_text_prompt("oi")
 
             err_event = json.dumps({"type": "error", "error": {"message": "negado"}})
             cp = subprocess.CompletedProcess([], 0, stdout=err_event, stderr="")
-            with mock.patch("prototype_agent.model.subprocess.run", return_value=cp):
+            with mock.patch("prototype_agent.model._run_process", return_value=cp):
                 with self.assertRaisesRegex(BrainUnavailable, "negado"):
                     brain._run_text_prompt("oi")
 
             cp_fail = subprocess.CompletedProcess([], 1, stdout="", stderr="quebrou tudo")
-            with mock.patch("prototype_agent.model.subprocess.run", return_value=cp_fail):
+            with mock.patch("prototype_agent.model._run_process", return_value=cp_fail):
                 with self.assertRaisesRegex(BrainUnavailable, "exit 1"):
                     brain._run_text_prompt("oi")
 
@@ -260,7 +261,7 @@ class RunTextPromptTests(unittest.TestCase):
                 stdout=json.dumps({"type": "text", "part": {"type": "text", "text": "ok"}})
                 + "\n" + json.dumps({"usage": {"input": 2, "output": 1}}),
                 stderr="")
-            with mock.patch("prototype_agent.model.subprocess.run", return_value=cp):
+            with mock.patch("prototype_agent.model._run_process", return_value=cp):
                 text = brain._run_text_prompt("oi", session_key="s1", model="m")
         self.assertEqual(text, "ok")
         self.assertEqual(events[0][0], "tokens")
