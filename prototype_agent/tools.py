@@ -252,7 +252,7 @@ def is_gitignored(path: Path, root: Path) -> bool:
             cp = subprocess.run(
                 ["git", "-C", str(root), "check-ignore", "-q", "--no-index", "--", str(rel)],
                 capture_output=True, text=True, check=False,
-            )
+                stdin=subprocess.DEVNULL)
             if cp.returncode == 0:
                 return True
             if cp.returncode == 1:
@@ -604,7 +604,8 @@ def _run_search_rg(pattern: str, base: Path, root: Path, max_matches: int) -> li
         "--", pattern, str(base),
     ]
     try:
-        cp = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=30)
+        cp = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=30,
+                                stdin=subprocess.DEVNULL)
     except Exception:
         return None
     # rg exit 0 = matches, 1 = no matches, others = error
@@ -772,7 +773,8 @@ def _git_cmd(ctx: ToolContext, args: list[str], timeout: int = 30) -> dict[str, 
     if not (root / ".git").exists():
         # maybe inside a git repo but .git is above? check
         probe = subprocess.run(["git", "-C", str(root), "rev-parse", "--is-inside-work-tree"],
-                               capture_output=True, text=True, check=False)
+                               capture_output=True, text=True, check=False,
+                               stdin=subprocess.DEVNULL)
         if probe.returncode != 0:
             return err("not_a_git_repo", "workspace não é um repositório git", {"cwd": str(root)})
     cmd = [
@@ -786,6 +788,7 @@ def _git_cmd(ctx: ToolContext, args: list[str], timeout: int = 30) -> dict[str, 
     ]
     try:
         cp = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout,
+                            stdin=subprocess.DEVNULL,
                             env={**os.environ, "GIT_PAGER": "cat", "PAGER": "cat"})
     except subprocess.TimeoutExpired:
         return err("timeout", "git command timeout", {"args": args})

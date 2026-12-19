@@ -73,7 +73,7 @@ class BrainTests(unittest.TestCase):
             self.assertIn("--agent", command)
             self.assertIn("--session", command)
             self.assertIn("ses_123", command)
-            self.assertEqual(command[-1], "oi")
+            self.assertNotIn("oi", command)  # prompt vai por stdin, fora do ps
 
 
 class ExecutorAndDaemonTests(unittest.TestCase):

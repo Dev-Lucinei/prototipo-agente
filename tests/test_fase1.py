@@ -32,7 +32,7 @@ import json, sys
 from pathlib import Path
 calls = Path.cwd() / "fake-opencode-calls.jsonl"
 with calls.open("a", encoding="utf-8") as fh:
-    fh.write(json.dumps(sys.argv[1:]) + "\\n")
+    fh.write(json.dumps({"argv": sys.argv[1:], "stdin": sys.stdin.read()}) + "\\n")
 print(json.dumps({"type": "step_start", "sessionID": "ses_fake"}))
 print(json.dumps({"type": "text", "sessionID": "ses_fake",
                   "part": {"type": "text", "text": "resposta do cérebro"}}))
@@ -65,12 +65,12 @@ class OpenCodeContinuityTests(unittest.TestCase):
                      (Path(tmp) / "fake-opencode-calls.jsonl")
                      .read_text(encoding="utf-8").splitlines()]
             self.assertEqual(len(calls), 2)
-            self.assertIn("CONTEXTO-COMPLETO", calls[0][-1])
-            self.assertIn("primeira", calls[0][-1])
-            self.assertNotIn("--session", calls[0])
-            self.assertIn("--session", calls[1])
-            self.assertIn("ses_fake", calls[1])
-            self.assertEqual(calls[1][-1], "segunda")
+            self.assertIn("CONTEXTO-COMPLETO", calls[0]["stdin"])
+            self.assertIn("primeira", calls[0]["stdin"])
+            self.assertNotIn("--session", calls[0]["argv"])
+            self.assertIn("--session", calls[1]["argv"])
+            self.assertIn("ses_fake", calls[1]["argv"])
+            self.assertEqual(calls[1]["stdin"], "segunda")
 
             mapping = json.loads(
                 (Path(tmp) / "state" / "opencode-sessions.json")
