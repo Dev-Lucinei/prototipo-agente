@@ -518,9 +518,12 @@ class AtomicAndWriteEdgeTests(unittest.TestCase):
                 self.skipTest("symlink não suportado")
             self.assertEqual(_tool_write_file(ctx, {"path": "dir", "content": "x"})["error_code"],
                              "is_directory")
-            # symlink interno é resolvido para o alvo real; escrita segue o alvo
+            # Fase 3: symlink age no link aprovado, nunca no alvo;
+            # escrita através de symlink é recusada e o alvo não muda
             written = _tool_write_file(ctx, {"path": "link.txt", "content": "x"})
-            self.assertTrue(written["ok"])
+            self.assertFalse(written["ok"])
+            self.assertEqual(written["error_code"], "symlink_target")
+            self.assertEqual((ws / "real.txt").read_text(encoding="utf-8"), "x")
             self.assertEqual(_tool_write_file(ctx, {"path": "b.txt", "content": "a\x00b"})["error_code"],
                              "binary_content")
 
@@ -881,19 +884,19 @@ class EnvAndExecEdgeTests(unittest.TestCase):
                 raise subprocess.TimeoutExpired("x", timeout)
 
         proc = FakeProc(terminate_fails=True, kill_fails=True)
-        with mock.patch("prototype_agent.tools.os.getpgid", side_effect=OSError("sem pgid")):
-            _kill_process_group(proc)
+        _kill_process_group(proc)
         self.assertTrue(proc.terminated)
         self.assertTrue(proc.killed)
         self.assertEqual(proc.waits, 2)
 
-        # com pgid: SIGTERM e depois SIGKILL quando wait falha
+        # pgid == pid do líder (start_new_session): SIGTERM, depois
+        # SIGKILL porque o wait falhou (líder não saiu)
         proc2 = FakeProc()
-        with mock.patch("prototype_agent.tools.os.getpgid", return_value=12345):
-            with mock.patch("prototype_agent.tools.os.killpg") as killpg_mock:
-                _kill_process_group(proc2)
-        self.assertEqual(killpg_mock.call_args_list[0].args, (12345, 15))
-        self.assertEqual(killpg_mock.call_args_list[1].args, (12345, 9))
+        with mock.patch("prototype_agent.tools.os.killpg") as killpg_mock:
+            _kill_process_group(proc2)
+        self.assertEqual(killpg_mock.call_args_list[0].args,
+                         (proc2.pid, 15))
+        self.assertEqual(killpg_mock.call_args_list[1].args, (proc2.pid, 9))
 
 
 if __name__ == "__main__":

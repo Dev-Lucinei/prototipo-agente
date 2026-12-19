@@ -44,7 +44,7 @@ Retorno padronizado:
 | `write_file` | B | `{path:string, content:string}` | atômico (temp+fsync+replace), cria dirs |
 | `edit_file` | B | `{path:string, old_string:string, new_string:string}` | ocorrência única exata; falha se 0 ou >1 |
 | `apply_patch` | B | `{patch:string}` | unified diff; valida tudo antes; rollback atômico; rejeita absoluto/traversal/binário/symlink/mode change/rename/create/delete |
-| `run_command` | B | `{argv:string[], cwd?:string}` | sem shell, stdin fechado, cwd validado, env sanitizado, saída limitada durante execução, timeout + kill process group |
+| `run_command` | C | `{argv:string[], cwd?:string}` | sem shell, stdin fechado, cwd validado, env sanitizado, saída limitada durante execução, timeout + kill process group |
 | `delete_file` | C | `{path:string}` | aprovação explícita; bloqueios de segurança aplicam |
 | `move_file` | C | `{src:string, dst:string}` | aprovação explícita; bloqueios de segurança aplicam |
 | `run_shell` | C | `{command:string, cwd?:string}` | sempre aprovação explícita; sem sandbox do SO |
@@ -53,12 +53,12 @@ Retorno padronizado:
 
 Padrão: `approve_writes`.
 
-| Modo | A | B escrita | B execução (`run_command`) | C / sensível |
+| Modo | A | B escrita | C execução (`run_command`/`run_shell`) | C / sensível |
 |---|---|---|---|---|
 | `read_only` | auto | bloqueado | bloqueado | bloqueado |
 | `approve_writes` | auto | aprovação | aprovação | aprovação |
 | `approve_exec` | auto | auto | aprovação | aprovação |
-| `full_access` | auto | auto | auto | aprovação |
+| `full_access` | auto | auto | aprovação | aprovação |
 
 Regras aplicadas:
 - Nenhum modo burla confinamento de workspace, bloqueio de `.git/` ou sensíveis.

@@ -32,7 +32,7 @@ DEFAULT_TOOL_MODE = ToolMode.APPROVE_WRITES
 
 # Ferramentas B consideradas "escrita" (auto em approve-exec). Execução B não.
 _WRITE_B_TOOLS = {"write_file", "edit_file", "apply_patch"}
-_EXEC_B_TOOLS = {"run_command"}
+_EXEC_B_TOOLS = set()  # run_command é classe C desde a Fase 3
 
 
 @dataclass

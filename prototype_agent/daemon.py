@@ -17,7 +17,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from .core import AgentHome, MemoryStore, Session, cleanup_sessions, utcnow
+from .core import (AgentHome, MemoryStore, Session, cleanup_sessions,
+                   utcnow, validate_session_id)
 from .delegation import OpenCodeDelegationClient
 from .events import EventLog
 from .executor import CommandDenied, Executor
@@ -75,6 +76,7 @@ class AgentDaemon:
         self._approved_chat_replies: dict[str, str] = {}
 
     def session(self, session_id: str = "default") -> Session:
+        validate_session_id(session_id)
         if session_id not in self._sessions:
             self._sessions[session_id] = Session(self.home, session_id=session_id)
         return self._sessions[session_id]
@@ -650,6 +652,11 @@ class AgentDaemon:
         from .tools import is_sensitive_path, resolve_workspace_path
         from .tool_loop import _args_summary, _approval_fingerprint, _hash_file
 
+        try:
+            validate_session_id(session_id)
+        except ValueError as exc:
+            return {"ok": False, "error_code": "invalid_session_id",
+                    "message": str(exc), "details": {"name": name}}
         args = args or {}
         if not isinstance(args, dict):
             return {"ok": False, "error_code": "invalid_args", "message": "args deve ser um objeto", "details": {"name": name}}
@@ -672,17 +679,21 @@ class AgentDaemon:
         ctx = ToolContext(workspace_root=self.home.root / "workspace")
         # detecta sensibilidade (mesma heurística do ToolLoop)
         sensitive = False
+        _write_tools = {"write_file", "edit_file", "apply_patch",
+                        "delete_file", "move_file"}
         for key in ("path", "src", "dst", "cwd"):
             v = args.get(key)
             if isinstance(v, str):
                 try:
                     p = resolve_workspace_path(v, ctx, for_write=False, allow_sensitive=True)
-                    if is_sensitive_path(p, ctx.workspace_root):
+                    if is_sensitive_path(p, ctx.workspace_root,
+                                         for_write=name in _write_tools):
                         sensitive = True
                         break
                 except Exception:
                     try:
-                        if is_sensitive_path(Path(ctx.workspace_root / v), ctx.workspace_root):
+                        if is_sensitive_path(Path(ctx.workspace_root / v), ctx.workspace_root,
+                                             for_write=name in _write_tools):
                             sensitive = True
                             break
                     except Exception:
@@ -696,7 +707,8 @@ class AgentDaemon:
                     if p.startswith("a/") or p.startswith("b/"):
                         p = p[2:]
                     try:
-                        if is_sensitive_path(Path(ctx.workspace_root / p), ctx.workspace_root):
+                        if is_sensitive_path(Path(ctx.workspace_root / p), ctx.workspace_root,
+                                             for_write=True):
                             sensitive = True
                             break
                     except Exception:
@@ -937,7 +949,16 @@ class _BodyError(Exception):
 def make_server(daemon: AgentDaemon | None = None, host: str = "127.0.0.1",
                 port: int = 8765, *, tenant_manager=None,
                 allow_non_loopback: bool = False,
+                local_token: str | None = None,
                 max_body_bytes: int = 1024 * 1024) -> ThreadingHTTPServer:
+    """Servidor HTTP com proteção loopback.
+
+    Single-tenant em loopback: Host precisa ser loopback/localhost
+    (anti DNS-rebinding), Origin presente precisa ser loopback
+    (anti-CSRF de página externa) e, se KODAMA_LOCAL_TOKEN estiver
+    definido, exige esse token (Bearer ou X-Kodama-Token). Multi-tenant
+    segue com API key por tenant, sem mudança.
+    """
     if daemon is None and tenant_manager is None:
         raise ValueError("make_server exige daemon ou tenant_manager")
     enforce_bind_policy(host, allow_non_loopback=allow_non_loopback,
@@ -1015,7 +1036,49 @@ def make_server(daemon: AgentDaemon | None = None, host: str = "127.0.0.1",
                 return None
             return active, tenant_id
 
+
+        def _loopback_guard(self) -> bool:
+            """True se pode prosseguir; responde 403/401 e retorna False."""
+            if getattr(self.server, "tenant_manager", None) is not None:
+                return True  # multi-tenant: auth por API key decide
+            host_header = (self.headers.get("Host") or "").strip()
+            hostname = host_header.rsplit(":", 1)[0].strip("[]") \
+                if host_header else ""
+            if hostname and not is_loopback_host(hostname):
+                self._send_json(403, {
+                    "ok": False, "error_code": "host_not_allowed",
+                    "message": "Host não permitido neste servidor local",
+                    "details": {}})
+                return False
+            origin = (self.headers.get("Origin") or "").strip()
+            if origin:
+                origin_host = urlsplit(origin).hostname or ""
+                if not is_loopback_host(origin_host):
+                    self._send_json(403, {
+                        "ok": False, "error_code": "origin_not_allowed",
+                        "message": "Origin externa não permitida (CSRF)",
+                        "details": {}})
+                    return False
+            token = getattr(self.server, "local_token", None)
+            if token:
+                auth = (self.headers.get("Authorization") or "").strip()
+                presented = auth[7:].strip() if auth.lower().startswith(
+                    "bearer ") else (self.headers.get("X-Kodama-Token")
+                                     or self.headers.get("X-API-Key") or "")
+                import hmac as _hmac
+                if not _hmac.compare_digest(presented, token):
+                    self._send_json(401, {
+                        "ok": False, "error_code": "unauthorized",
+                        "message": "token local obrigatório "
+                                   "(KODAMA_LOCAL_TOKEN)",
+                        "details": {}},
+                        headers={"WWW-Authenticate": 'Bearer realm="kodama"'})
+                    return False
+            return True
+
         def do_GET(self) -> None:
+            if not self._loopback_guard():
+                return
             url = urlsplit(self.path)
             path = url.path
             if path == "/api/health":
@@ -1077,6 +1140,8 @@ def make_server(daemon: AgentDaemon | None = None, host: str = "127.0.0.1",
                 self._send(200, UI.encode(), "text/html; charset=utf-8")
 
         def do_POST(self) -> None:
+            if not self._loopback_guard():
+                return
             path = urlsplit(self.path).path
             resolved = self._auth_daemon()
             if resolved is None:
@@ -1098,6 +1163,10 @@ def make_server(daemon: AgentDaemon | None = None, host: str = "127.0.0.1",
                     self._send_json(200, {"reply": reply})
                 except QuotaExceeded as exc:
                     self._send_json(429, exc.to_dict())
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False,
+                                          "error_code": "invalid_session_id",
+                                          "message": str(exc), "details": {}})
                 except Exception as exc:
                     self._send_json(500, {"ok": False, "error_code": "internal_error",
                                           "message": str(exc), "details": {}})
@@ -1159,6 +1228,8 @@ def make_server(daemon: AgentDaemon | None = None, host: str = "127.0.0.1",
     server.daemon = daemon  # type: ignore[attr-defined]
     server.tenant_manager = tenant_manager  # type: ignore[attr-defined]
     server.max_body_bytes = int(max_body_bytes)  # type: ignore[attr-defined]
+    server.local_token = local_token or os.environ.get(  # type: ignore[attr-defined]
+        "KODAMA_LOCAL_TOKEN") or None
     return server
 
 

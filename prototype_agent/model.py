@@ -19,6 +19,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .env_safety import minimal_env
+
 
 class BrainUnavailable(RuntimeError):
     """Cérebro indisponível (transporte, spawn, erro do provedor)."""
@@ -113,7 +115,8 @@ def resolve_opencode_binary(explicit: str | None = None) -> str:
 
 
 def _run_capture(command: list[str], timeout: int = 30) -> subprocess.CompletedProcess:
-    return _run_process(command, timeout=timeout)
+    return _run_process(command, timeout=timeout,
+                        env=minimal_env(brain=True))
 
 
 def doctor(binary: str | None = None, probe_timeout: float = 30) -> dict:
@@ -365,12 +368,10 @@ class OpenCodeBrain:
                 out = out.replace(secret, "[REDACTED]")
         return out
 
-    def _subprocess_env(self) -> dict[str, str] | None:
-        if not self._env_overrides:
-            return None
-        merged = dict(os.environ)
-        merged.update(self._env_overrides)
-        return merged
+    def _subprocess_env(self) -> dict[str, str]:
+        # Allowlist estrita + overrides do próprio tenant (BYOK).
+        # Segredos de outros tenants nunca entram no cérebro.
+        return minimal_env(self._env_overrides, brain=True)
 
     def _record_usage(self, stdout: str, session_key: str, model: str | None) -> None:
         if self.usage_recorder is None:

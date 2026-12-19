@@ -9,6 +9,8 @@ import shlex
 import subprocess
 from pathlib import Path
 
+from .env_safety import minimal_env
+
 ALLOWED_COMMANDS = {"echo", "date", "pwd", "ls", "whoami"}
 
 
@@ -38,7 +40,8 @@ class Executor:
             raise CommandDenied("caminhos absolutos e '..' não são permitidos")
         completed = subprocess.run(
             parts, cwd=self.workspace, capture_output=True, text=True,
-            timeout=self.timeout, check=False, stdin=subprocess.DEVNULL)
+            timeout=self.timeout, check=False, stdin=subprocess.DEVNULL,
+            env=minimal_env())
         return {
             "command": command,
             "exit_code": completed.returncode,
