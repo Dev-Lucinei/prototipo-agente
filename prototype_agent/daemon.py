@@ -24,7 +24,7 @@ from .events import EventLog
 from .executor import CommandDenied, Executor
 from .model import BrainUnavailable, MockBrain, OpenCodeBrain
 from .policy import (PolicyGate, approval_target, evaluate_action,
-                     DEFAULT_TOOL_MODE, ToolMode)
+                     evaluate_tool_call, DEFAULT_TOOL_MODE, ToolMode)
 from .quotas import QuotaExceeded, QuotaLimits
 from .tool_loop import ToolLoop, ToolLoopConfig, _args_summary
 from .tools import ToolContext, build_default_registry
@@ -260,7 +260,10 @@ class AgentDaemon:
                 "reason": "aprovação explícita registrada",
             })
             return {"approved": True, "approval_id": approval_id,
-                    "always_allow_granular": grant}
+                    "always_allow_granular": grant,
+                    "tool_mode": self.tool_mode.value
+                    if hasattr(self.tool_mode, "value")
+                    else str(self.tool_mode)}
 
     def reject(self, approval_id: str) -> dict:
         with self._approval_lock:
@@ -321,6 +324,159 @@ class AgentDaemon:
             self._expire_approvals_locked()
             key = (self.tenant_id, session_id, tool, target)
             return key in self._always_grants
+
+    # --- dados reais para a interface web (sessões, memória, ferramentas) ---
+    def sessions_list(self) -> list[dict]:
+        """Sessões reais em disco + carregadas, mais recentes primeiro."""
+        found: dict[str, dict] = {}
+        agents_dir = self.home.root / "agents"
+        if agents_dir.is_dir():
+            for transcript in agents_dir.glob("agent-*/sessions/*.jsonl"):
+                sid = transcript.stem
+                title, count, last_at = sid, 0, None
+                try:
+                    lines = [ln for ln in transcript.read_text(
+                        encoding="utf-8").splitlines() if ln.strip()]
+                    count = len(lines)
+                    for ln in lines:
+                        try:
+                            msg = json.loads(ln)
+                        except ValueError:
+                            continue
+                        if msg.get("at"):
+                            last_at = msg["at"]
+                        if title == sid and msg.get("role") == "user" \
+                                and str(msg.get("content", "")).strip():
+                            title = str(msg["content"]).strip()[:80]
+                except OSError:
+                    continue
+                found[sid] = {
+                    "session_id": sid, "title": title, "messages": count,
+                    "updated_at": last_at or datetime.fromtimestamp(
+                        transcript.stat().st_mtime).astimezone().isoformat(
+                            timespec="seconds"),
+                    "loaded": sid in self._sessions,
+                }
+        for sid in self._sessions:
+            found.setdefault(sid, {
+                "session_id": sid, "title": sid, "messages": 0,
+                "updated_at": None, "loaded": True})
+        return sorted(found.values(),
+                      key=lambda s: s["updated_at"] or "", reverse=True)
+
+    def _memory_files(self) -> list[Path]:
+        files = []
+        long_term = self.home.root / "MEMORY.md"
+        if long_term.exists():
+            files.append(long_term)
+        memory_dir = self.home.root / "memory"
+        if memory_dir.is_dir():
+            files += sorted(memory_dir.rglob("*.md"), reverse=True)
+        return files
+
+    def memory_entries(self, limit: int = 100) -> list[dict]:
+        """Fatos/preferências reais: linhas de nota da memória longa e diária."""
+        import re as _re
+        entries: list[dict] = []
+        for path in self._memory_files():
+            rel = str(path.relative_to(self.home.root))
+            date = path.stem if _re.fullmatch(r"\d{4}-\d{2}-\d{2}", path.stem) else None
+            heading = None
+            try:
+                lines = path.read_text(encoding="utf-8").splitlines()
+            except OSError:
+                continue
+            for number, line in enumerate(lines, 1):
+                stripped = line.strip()
+                if stripped.startswith("#"):
+                    heading = stripped.lstrip("# ").strip() or heading
+                    continue
+                if not stripped.startswith(("- ", "* ")):
+                    continue
+                text = stripped[2:].strip()
+                time_match = _re.match(r"\[(\d{2}:\d{2})\]\s*(.*)", text)
+                at = None
+                if time_match:
+                    at, text = time_match.group(1), time_match.group(2).strip()
+                if not text:
+                    continue
+                tags = _re.findall(r"#([\wÀ-ÿ-]+)", text)
+                entries.append({
+                    "id": f"{rel}:{number}", "text": text,
+                    "tag": tags[0] if tags else (heading if date is None else None),
+                    "source": rel, "date": date, "at": at, "line": number,
+                })
+                if len(entries) >= limit:
+                    return entries
+        return entries
+
+    def _memory_line_target(self, entry_id: str):
+        """Resolve id 'arquivo:linha' só dentro de MEMORY.md/memory/**.md."""
+        rel, _, line_raw = str(entry_id).rpartition(":")
+        try:
+            line_no = int(line_raw)
+        except ValueError:
+            return None, None, None
+        root = self.home.root.resolve()
+        path = (root / rel).resolve()
+        allowed = path == root / "MEMORY.md" or (
+            path.suffix == ".md" and (root / "memory") in path.parents)
+        if not allowed or not path.is_file() or line_no < 1:
+            return None, None, None
+        lines = path.read_text(encoding="utf-8").splitlines()
+        if line_no > len(lines) or not lines[line_no - 1].strip().startswith(("- ", "* ")):
+            return None, None, None
+        return path, lines, line_no
+
+    def memory_update(self, entry_id: str, text: str) -> dict:
+        text = str(text).strip()
+        if not text or "\n" in text:
+            return {"ok": False, "error_code": "invalid_args",
+                    "message": "texto da memória deve ser uma linha não vazia"}
+        path, lines, line_no = self._memory_line_target(entry_id)
+        if path is None:
+            return {"ok": False, "error_code": "not_found",
+                    "message": "entrada de memória não encontrada"}
+        import re as _re
+        old = lines[line_no - 1]
+        prefix = _re.match(r"^(\s*[-*]\s+(?:\[\d{2}:\d{2}\]\s*)?)", old)
+        lines[line_no - 1] = (prefix.group(1) if prefix else "- ") + text
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return {"ok": True, "id": entry_id, "text": text}
+
+    def memory_delete(self, entry_id: str) -> dict:
+        path, lines, line_no = self._memory_line_target(entry_id)
+        if path is None:
+            return {"ok": False, "error_code": "not_found",
+                    "message": "entrada de memória não encontrada"}
+        removed = lines.pop(line_no - 1)
+        path.write_text("\n".join(lines) + ("\n" if lines else ""),
+                        encoding="utf-8")
+        return {"ok": True, "id": entry_id, "removed": removed.strip()}
+
+    def tools_info(self) -> dict:
+        """Ferramentas reais com permissão efetiva do modo global atual."""
+        mode = self.tool_mode.value if hasattr(self.tool_mode, "value") \
+            else str(self.tool_mode)
+        tools = []
+        for spec in self.tool_registry.list_specs():
+            decision = evaluate_tool_call(spec.name, spec.action_class, mode)
+            if decision.allowed:
+                permission = "always_allow"
+            elif decision.requires_approval:
+                permission = "ask_first"
+            else:
+                permission = "never"
+            tools.append({
+                "name": spec.name, "description": spec.description,
+                "action_class": spec.action_class,
+                "input_schema": spec.schema, "permission": permission,
+                "permission_reason": decision.reason,
+            })
+        return {"tools": tools, "mode": mode,
+                "permission_scope": "global",
+                "permission_note": "A permissão é do modo global do agente; "
+                                   "não há permissão individual por ferramenta."}
 
     def _make_tool_approver(self, session_id: str):
         def approver(req: dict) -> dict:
@@ -1085,16 +1241,15 @@ def make_server(daemon: AgentDaemon | None = None, host: str = "127.0.0.1",
                     "tool_mode": active.tool_mode.value if hasattr(active.tool_mode, "value") else str(active.tool_mode),
                 }})
             elif path == "/api/tools":
-                tools = []
-                for s in active.tool_registry.list_specs():
-                    tools.append({
-                        "name": s.name,
-                        "description": s.description,
-                        "action_class": s.action_class,
-                        "input_schema": s.schema,
-                    })
-                mode_value = active.tool_mode.value if hasattr(active.tool_mode, "value") else str(active.tool_mode)
-                self._send_json(200, {"ok": True, "data": {"tools": tools, "mode": mode_value}})
+                self._send_json(200, {"ok": True, "data": active.tools_info()})
+            elif path == "/api/sessions":
+                self._send_json(200, {"ok": True, "data": {
+                    "sessions": active.sessions_list()}})
+            elif path == "/api/memory":
+                entries = active.memory_entries()
+                self._send_json(200, {"ok": True, "data": {
+                    "entries": entries, "count": len(entries),
+                    "local": True}})
             elif path == "/api/approvals":
                 self._send_json(200, {"ok": True, "data": {"pending": active.pending_approvals()}})
             elif path == "/api/audit/export":
@@ -1207,6 +1362,25 @@ def make_server(daemon: AgentDaemon | None = None, host: str = "127.0.0.1",
                                           "error_code": "approval_conflict",
                                           "message": f"aprovação em estado {result.get('reason')}",
                                           "details": result})
+                return
+
+            if path == "/api/memory/update":
+                result = active.memory_update(str(payload.get("id") or ""),
+                                              str(payload.get("text") or ""))
+                self._send_json(200 if result.get("ok") else 400,
+                                {"ok": bool(result.get("ok")), "data": result}
+                                if result.get("ok") else
+                                {"ok": False, "error_code": result.get("error_code"),
+                                 "message": result.get("message"), "details": {}})
+                return
+
+            if path == "/api/memory/delete":
+                result = active.memory_delete(str(payload.get("id") or ""))
+                self._send_json(200 if result.get("ok") else 400,
+                                {"ok": bool(result.get("ok")), "data": result}
+                                if result.get("ok") else
+                                {"ok": False, "error_code": result.get("error_code"),
+                                 "message": result.get("message"), "details": {}})
                 return
 
             self._send_json(404, {"ok": False, "error_code": "not_found",
