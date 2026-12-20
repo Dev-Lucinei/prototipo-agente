@@ -283,7 +283,7 @@ def main(argv: list[str] | None = None) -> int:
     colors = terminal_ui.Colors.detect(
         sys.stdout, no_color=bool(getattr(args, "no_color", False)))
     spinner_enabled = interactive and _stream_is_tty(sys.stderr)
-    spinner = terminal_ui.Spinner(sys.stderr, enabled=spinner_enabled)
+    spinner = terminal_ui.Spinner(sys.stderr, enabled=spinner_enabled, colors=colors)
 
     home = Path(args.home)
     if args.command == "hash-key":
@@ -366,7 +366,8 @@ def main(argv: list[str] | None = None) -> int:
                 reply = daemon.chat(args.message, session_id=args.session)
             if interactive:
                 reply = _handle_pending_chat(daemon, args, colors, spinner, reply)
-            print(reply)
+            print(terminal_ui.render_reply(reply, colors=colors)
+                  if interactive else reply)
         except QuotaExceeded as exc:
             print(f"erro de cota: {exc}", file=sys.stderr)
             return 2

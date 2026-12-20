@@ -1,21 +1,34 @@
 """Experiência visual da CLI Kodama Forest (stdlib apenas).
 
+Fiel ao mockup Stitch "Kodama — CLI Terminal": banner em caixa com borda
+arredondada, selo "kodama" nas respostas, caixa de aprovação com selo de
+risco e diff colorido, status em tabela alinhada e rodapé de atalhos.
+
 Princípios:
 - cores ANSI só em TTY, nunca com NO_COLOR/--no-color/TERM=dumb;
+- contraste real: a paleta é adaptativa (tema escuro/claro detectado por
+  KODAMA_THEME ou COLORFGBG) e toda cor de texto tem contraste >= 4.5:1
+  sobre o fundo do tema — nada de verde-musgo escuro sobre carvão;
+- prompt do readline com marcadores \\001/\\002 em volta dos escapes ANSI,
+  para o readline calcular a largura certa e não redesenhar o ❯ em cascata;
 - nenhuma telemetria inventada: servidor é sondado de verdade (loopback) e
-  uso/cotas vêm do UsageStore/QuotaLimits reais quando existirem;
-- helpers puros/renderizadores para banner, prompt de aprovação, tabela de
-  status, spinner e rodapé de atalhos.
+  uso/cotas vêm do UsageStore/QuotaLimits reais quando existirem.
 """
 from __future__ import annotations
 
 import os
+import re
 import socket
 import sys
 import threading
+import unicodedata
+from datetime import datetime
 from typing import Any, Callable, Iterable, TextIO
 
-# Paleta Kodama Forest: verde-musgo/sálvia/terrosos sobre carvão-floresta.
+# Versão real do pacote (tag v1.0.0 do repositório).
+VERSION = "1.0.0"
+
+# Paleta de marca Kodama Forest (referência do design system).
 HEX_COLORS: dict[str, str] = {
     "primary": "#144227",
     "moss": "#2E5E3B",
@@ -27,24 +40,111 @@ HEX_COLORS: dict[str, str] = {
     "warn": "#D9A441",
 }
 
+# Paletas de TEXTO por tema, todas com contraste >= 4.5:1 sobre o fundo
+# (escuro #131411 / claro #FBF9F4). Os nomes semânticos são os mesmos;
+# só o tom muda para continuar legível nos dois fundos.
+THEME_COLORS: dict[str, dict[str, str]] = {
+    "dark": {
+        "primary": "#8FD0A0",
+        "moss": "#8FD0A0",
+        "sage": "#B7CDB4",
+        "cream": "#F3EBDD",
+        "earth": "#D8B48F",
+        "bg": "#131411",
+        "danger": "#F0A58E",
+        "warn": "#EBC06A",
+        "diff_add": "#8FD0A0",
+        "diff_del": "#F0A58E",
+    },
+    "light": {
+        "primary": "#144227",
+        "moss": "#1E5631",
+        "sage": "#3E6B4F",
+        "cream": "#243B2A",
+        "earth": "#7A4E26",
+        "bg": "#FBF9F4",
+        "danger": "#A33B32",
+        "warn": "#7A5200",
+        "diff_add": "#1E6B3A",
+        "diff_del": "#A33B32",
+    },
+}
+THEME_BG = {"dark": "#131411", "light": "#FBF9F4"}
+
 
 def _hex_to_rgb(value: str) -> tuple[int, int, int]:
     value = value.lstrip("#")
     return int(value[0:2], 16), int(value[2:4], 16), int(value[4:6], 16)
 
 
+def _ansi_fg(hex_color: str) -> str:
+    r, g, b = _hex_to_rgb(hex_color)
+    return f"\x1b[38;2;{r};{g};{b}m"
+
+
+def _ansi_bg(hex_color: str) -> str:
+    r, g, b = _hex_to_rgb(hex_color)
+    return f"\x1b[48;2;{r};{g};{b}m"
+
+
 ANSI_COLORS: dict[str, str] = {
-    name: f"\x1b[38;2;{r};{g};{b}m"
-    for name, (r, g, b) in ((n, _hex_to_rgb(h)) for n, h in HEX_COLORS.items())
+    name: _ansi_fg(h) for name, h in HEX_COLORS.items()
 }
 ANSI_RESET = "\x1b[0m"
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m|[\x01\x02]")
+
+
+def strip_ansi(text: str) -> str:
+    return _ANSI_RE.sub("", text)
+
+
+def visible_width(text: str) -> int:
+    """Largura visível no terminal (sem ANSI; leste-asiático largo = 2)."""
+    width = 0
+    for ch in strip_ansi(text):
+        width += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return width
+
+
+def _luminance(hex_color: str) -> float:
+    channels = []
+    for value in _hex_to_rgb(hex_color):
+        c = value / 255.0
+        channels.append(c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4)
+    r, g, b = channels
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def contrast_ratio(fg: str, bg: str) -> float:
+    la, lb = _luminance(fg), _luminance(bg)
+    hi, lo = max(la, lb), min(la, lb)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def detect_theme(env: dict[str, str] | None = None) -> str:
+    """Tema do terminal: KODAMA_THEME > COLORFGBG > escuro (mockup)."""
+    env = os.environ if env is None else env
+    theme = (env.get("KODAMA_THEME") or "").strip().lower()
+    if theme in ("light", "claro"):
+        return "light"
+    if theme in ("dark", "escuro"):
+        return "dark"
+    colorfgbg = env.get("COLORFGBG") or ""
+    parts = colorfgbg.split(";")
+    if parts and parts[-1].strip().isdigit():
+        bg = int(parts[-1].strip())
+        if bg in (7, 15):
+            return "light"
+    return "dark"
+
 
 class Colors:
-    """Paleta com degradação graciosa (sem ANSI quando desabilitada)."""
+    """Paleta adaptativa com degradação graciosa (sem ANSI se desabilitada)."""
 
-    def __init__(self, enabled: bool = False) -> None:
+    def __init__(self, enabled: bool = False, theme: str = "dark") -> None:
         self.enabled = bool(enabled)
+        self.theme = theme if theme in THEME_COLORS else "dark"
 
     @classmethod
     def detect(cls, stream: TextIO | None = None, *, no_color: bool = False,
@@ -61,18 +161,78 @@ class Colors:
             and "NO_COLOR" not in env
             and env.get("TERM") != "dumb"
         )
-        return cls(enabled)
+        return cls(enabled, theme=detect_theme(env))
+
+    def hex(self, color: str) -> str:
+        return THEME_COLORS[self.theme].get(color, THEME_COLORS[self.theme]["cream"])
 
     def paint(self, text: str, color: str = "cream") -> str:
         if not self.enabled:
             return text
-        code = ANSI_COLORS.get(color, ANSI_COLORS["cream"])
-        return f"{code}{text}{ANSI_RESET}"
+        return f"{_ansi_fg(self.hex(color))}{text}{ANSI_RESET}"
+
+    def paint_bg(self, text: str, bg: str = "moss", fg: str = "#F3EBDD") -> str:
+        """Selo com fundo (ex.: 'kodama'); fg claro sobre verde nos 2 temas."""
+        if not self.enabled:
+            return text
+        bg_hex = "#2E5E3B" if bg == "moss" else self.hex(bg)
+        return f"{_ansi_bg(bg_hex)}{_ansi_fg(fg)}{text}{ANSI_RESET}"
 
     def bold(self, text: str) -> str:
         if not self.enabled:
             return text
         return f"\x1b[1m{text}\x1b[0m"
+
+    def prompt(self, text: str, color: str = "moss") -> str:
+        """Prompt para input()/readline.
+
+        Os escapes ANSI vão entre \\001 e \\002 (marcadores de largura zero
+        do readline). Sem isso o readline conta os bytes do escape como
+        colunas, erra a largura do prompt e redesenha o ❯ em cascata a
+        cada tecla/redimensionamento — o defeito visto na captura.
+        """
+        if not self.enabled:
+            return text
+        return f"\x01{_ansi_fg(self.hex(color))}\x02{text}\x01{ANSI_RESET}\x02"
+
+
+# ---------------------------------------------------------------- caixas
+
+def _box(rows: list[tuple[str, str | None]], colors: Colors,
+         width: int | None = None, border_color: str = "sage") -> str:
+    """Caixa com borda arredondada ╭─╮│╰─╯.
+
+    rows: (texto já pintado ou puro, texto à direita já pintado ou None).
+    Linhas divisórias: texto == "\\x00div" desenha ├─┤.
+    """
+    plain_widths = []
+    for left, right in rows:
+        if left == "\x00div":
+            continue
+        w = visible_width(left)
+        if right:
+            w += 2 + visible_width(right)
+        plain_widths.append(w)
+    inner = width if width is not None else max(plain_widths, default=0)
+    inner = max(inner, 10)
+    top = "╭" + "─" * (inner + 2) + "╮"
+    bottom = "╰" + "─" * (inner + 2) + "╯"
+    out = [colors.paint(top, border_color)]
+    for left, right in rows:
+        if left == "\x00div":
+            out.append(colors.paint("├" + "─" * (inner + 2) + "┤", border_color))
+            continue
+        if right:
+            gap = inner - visible_width(left) - visible_width(right)
+            content = left + " " * max(gap, 1) + right
+        else:
+            content = left + " " * max(inner - visible_width(left), 0)
+        out.append(
+            colors.paint("│", border_color) + " " + content + " "
+            + colors.paint("│", border_color)
+        )
+    out.append(colors.paint(bottom, border_color))
+    return "\n".join(out)
 
 
 def render_banner(
@@ -83,25 +243,59 @@ def render_banner(
     server: str = "offline",
     server_addr: str = "127.0.0.1:8765",
     home: str | None = None,
+    version: str = VERSION,
 ) -> str:
-    """Banner inicial dos comandos interativos (chat/tool-task)."""
+    """Banner em caixa, fiel ao mockup: logo + título + subtítulo + estado."""
     c = colors or Colors(False)
     logo = [
-        r"    .-~~~-.",
-        r"   (  o o  )",
-        r"    `-.__.-'",
+        r"  .-~~~-.",
+        r" (  o o  )",
+        r"  `-.__.-'",
     ]
-    lines: list[str] = []
-    for line in logo:
-        lines.append("  " + c.paint(line, "moss"))
-    lines.append("  " + c.bold(c.paint("Kodama CLI", "cream")))
-    lines.append("  " + c.paint(f"Cérebro: {brain}  ·  Modo: {mode}", "sage"))
+    title = c.bold(c.paint("Kodama CLI", "cream")) + "  " + c.paint(f"v{version}", "sage")
+    subtitle = c.paint(
+        "Assistente pessoal local · calmo, privado e orientado a ferramentas",
+        "sage")
+    server_dot = "●" if server == "online" else "○"
     server_color = "moss" if server == "online" else "earth"
-    lines.append(
-        "  " + c.paint(f"Servidor: {server} ({server_addr})", server_color)
+    state = (
+        c.paint(f"Cérebro: {brain}", "cream")
+        + c.paint("  ·  ", "sage")
+        + c.paint(f"Modo: {mode}", "cream")
     )
+    server_line = c.paint(
+        f"Servidor: {server_dot} {server} ({server_addr})", server_color)
+    rows: list[tuple[str, str | None]] = [
+        (c.paint(logo[0], "moss") + "   " + title, None),
+        (c.paint(logo[1], "moss"), None),
+        (c.paint(logo[2], "moss"), None),
+        (subtitle, None),
+        ("\x00div", None),
+        (state, None),
+        (server_line, None),
+    ]
     if home:
-        lines.append("  " + c.paint(f"Casa: {home}", "sage"))
+        rows.append((c.paint(f"Casa: {home}", "sage"), None))
+    return _box(rows, c)
+
+
+def render_reply(text: str, *, colors: Colors | None = None,
+                 when: datetime | None = None) -> str:
+    """Resposta do agente com selo verde 'kodama' + hora, bullets •."""
+    c = colors or Colors(False)
+    when = when or datetime.now()
+    badge = c.paint_bg(" kodama ", "moss")
+    header = badge + " " + c.paint(when.strftime("%H:%M"), "sage")
+    lines = [header]
+    for raw in (text or "").splitlines() or [""]:
+        stripped = raw.lstrip()
+        if stripped.startswith(("- ", "* ", "• ")):
+            indent = raw[: len(raw) - len(stripped)]
+            lines.append(
+                indent + c.paint("•", "moss") + " "
+                + c.paint(stripped[2:], "cream"))
+        else:
+            lines.append(c.paint(raw, "cream") if raw else "")
     return "\n".join(lines)
 
 
@@ -109,8 +303,8 @@ def render_footer(*, colors: Colors | None = None) -> str:
     """Rodapé de atalhos dos modos interativos."""
     c = colors or Colors(False)
     return c.paint(
-        "Atalhos: [a]provar  [r]ejeitar  [s]empre permitir  ·  /help comandos  ·  "
-        "↑↓ histórico  ·  Ctrl+C/Ctrl+D sair",
+        "Ctrl+C sair  ·  /help comandos  ·  ↑↓ histórico  ·  "
+        "[a]provar [r]ejeitar [s]empre permitir",
         "sage",
     )
 
@@ -143,7 +337,7 @@ def format_bar(used: int, limit: int, width: int = 10) -> str:
         ratio = max(0.0, min(1.0, used / limit))
         filled = int(round(ratio * width))
         pct = max(0, min(100, int(used * 100 / limit)))
-    bar = "#" * filled + "-" * (width - filled)
+    bar = "█" * filled + "░" * (width - filled)
     return f"[{bar}] {pct}%"
 
 
@@ -217,7 +411,7 @@ def render_status(
     usage: dict[str, Any] | None = None,
     quotas: Any = None,
 ) -> str:
-    """Tabela alinhada do `kodama status` (TTY)."""
+    """Tabela alinhada do `kodama status` em caixa arredondada (TTY)."""
     c = colors or Colors(False)
     tools = status.get("tools") or []
     sessions = status.get("sessions_loaded") or []
@@ -228,11 +422,12 @@ def render_status(
     if server is None:
         server = str(status.get("server") or "desconhecido")
     if server in ("online", "offline"):
-        server_text = f"{server} ({server_addr})"
+        dot = "●" if server == "online" else "○"
+        server_text = f"{dot} {server} ({server_addr})"
     else:
         server_text = server
     mode = status.get("tool_mode") or status.get("mode") or "—"
-    rows = [
+    rows_data = [
         ("Agente", str(status.get("agent", "—"))),
         ("Cérebro", str(status.get("brain", "—"))),
         ("Modo", str(mode)),
@@ -240,25 +435,23 @@ def render_status(
         ("Sessões", sessions_text),
         ("Servidor", server_text),
     ]
-    label_w = max(len(label) for label, _ in rows)
-    value_w = max(len(value) for _, value in rows)
-    inner = label_w + 3 + value_w
-    border = "+" + "-" * (inner + 2) + "+"
-    out = [
-        c.paint(border, "sage"),
-        "| " + c.bold(c.paint("Kodama Forest — status".ljust(inner), "cream")) + " " + c.paint("|", "sage"),
-        c.paint(border, "sage"),
+    label_w = max(len(label) for label, _ in rows_data)
+    rows: list[tuple[str, str | None]] = [
+        (c.bold(c.paint("Kodama Forest — status", "cream")), None),
+        ("\x00div", None),
     ]
-    for label, value in rows:
-        left = c.paint(label.ljust(label_w), "sage")
-        sep = c.paint(" | ", "moss")
-        right = c.paint(value.ljust(value_w), "cream")
-        out.append(c.paint("|", "sage") + " " + left + sep + right + " " + c.paint("|", "sage"))
-    out.append(c.paint(border, "sage"))
+    for label, value in rows_data:
+        value_color = "moss" if label == "Servidor" and server == "online" else "cream"
+        rows.append((
+            c.paint(label.ljust(label_w), "sage") + "  "
+            + c.paint(value, value_color),
+            None,
+        ))
+    out = _box(rows, c)
     usage_text = render_usage(usage, quotas, colors=c)
     if usage_text:
-        out.append(usage_text)
-    return "\n".join(out)
+        out += "\n" + usage_text
+    return out
 
 
 def _summarize_args(args_summary: Any) -> str:
@@ -298,40 +491,54 @@ def render_approval_prompt(
     colors: Colors | None = None,
     diff: str | None = None,
 ) -> str:
-    """Bloco de aprovação de ferramenta no formato Kodama Forest."""
+    """Caixa de aprovação fiel ao mockup: ⚠ título, selo de risco, diff."""
     c = colors or Colors(False)
     tool = req.get("tool") or req.get("action") or "desconhecida"
     action_class = str(req.get("action_class") or req.get("class") or "?")
-    risk_level = {"A": "baixo", "B": "moderado", "C": "alto"}.get(action_class, "desconhecido")
+    risk_level = {"A": "baixo", "B": "moderado", "C": "alto"}.get(
+        action_class, "desconhecido")
     reason = req.get("reason") or "requer aprovação explícita"
     sensitivity = " · caminho sensível" if req.get("sensitive") else ""
     target = _approval_target(req)
     diff_text = diff if diff is not None else (req.get("diff") or req.get("diff_summary"))
-    lines: list[tuple[str, str]] = [
-        (f"Ferramenta: {tool}", "cream"),
-        (f"Alvo: {target}", "cream"),
-        (f"Risco: {risk_level.upper()} (classe {action_class}){sensitivity} — {reason}", "warn"),
+
+    if req.get("path"):
+        title = f"⚠ Kodama quer executar {tool} em {req['path']}"
+    else:
+        title = f"⚠ Kodama quer executar {tool}"
+    risk_badge = c.paint(f"risco: {risk_level}", "warn")
+    rows: list[tuple[str, str | None]] = [
+        (c.bold(c.paint(title, "warn")), risk_badge),
+        (c.paint(f"Ferramenta: {tool}", "cream"), None),
+        (c.paint(f"Alvo: {target}", "cream"), None),
+        (c.paint(
+            f"Risco: {risk_level.upper()} (classe {action_class})"
+            f"{sensitivity} — {reason}", "warn"), None),
     ]
     if isinstance(diff_text, str) and diff_text.strip():
-        lines.append(("Diff resumido:", "sage"))
+        rows.append((c.paint("Diff resumido:", "sage"), None))
         diff_lines = diff_text.strip().splitlines()[:8]
         for dline in diff_lines:
-            lines.append((f"  {dline[:72]}", "cream"))
+            text = f"  {dline[:72]}"
+            if dline.startswith("+") and not dline.startswith("+++"):
+                color = "diff_add"
+            elif dline.startswith("-") and not dline.startswith("---"):
+                color = "diff_del"
+            else:
+                color = "sage"
+            rows.append((c.paint(text, color), None))
         if len(diff_text.strip().splitlines()) > 8:
-            lines.append(("  … (diff truncado)", "sage"))
-    lines.append((
-        "Escopo: somente esta ação/alvo; aprovação explícita auditada. Política A/B/C inalterada.",
-        "sage",
+            rows.append((c.paint("  … (diff truncado)", "sage"), None))
+    rows.append((c.paint(
+        "Escopo: somente esta ação/alvo; aprovação explícita auditada.", "sage"), None))
+    rows.append((c.paint("Política A/B/C inalterada.", "sage"), None))
+    rows.append((
+        c.paint("[a]provar", "moss") + "  "
+        + c.paint("[r]ejeitar", "danger") + "  "
+        + c.paint("[s]empre permitir", "sage"),
+        None,
     ))
-    lines.append(("[a]provar  [r]ejeitar  [s]empre permitir", "moss"))
-    inner = max(len(text) for text, _ in lines) + 2
-    border = "+" + "-" * inner + "+"
-    out = [c.paint(border, "sage")]
-    for text, color in lines:
-        padded = " " + text.ljust(inner - 2) + " "
-        out.append(c.paint("|", "sage") + c.paint(padded, color) + c.paint("|", "sage"))
-    out.append(c.paint(border, "sage"))
-    return "\n".join(out)
+    return _box(rows, c, border_color="earth")
 
 
 _CHOICES = {
@@ -356,7 +563,7 @@ def ask_approval(
     read_line: Callable[[str], str] | None = None,
     diff: str | None = None,
 ) -> str:
-    """Exibe o prompt e lê a decisão. EOF/Ctrl+C => rejeitar (seguro)."""
+    """Exibe a caixa e lê a decisão. EOF/Ctrl+C => rejeitar (seguro)."""
     output = output if output is not None else sys.stdout
 
     def _default_read_line(prompt: str) -> str:
@@ -385,12 +592,13 @@ def ask_approval(
 
 
 class Spinner:
-    """Spinner simples na espera do cérebro; no-op em stream não-TTY."""
+    """Spinner 'pensando…' na espera do cérebro; no-op em não-TTY."""
 
-    FRAMES = ("|", "/", "-", "\\")
+    FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 
     def __init__(self, stream: TextIO | None = None, *, enabled: bool | None = None,
-                 message: str = "pensando...", interval: float = 0.1) -> None:
+                 message: str = "pensando…", interval: float = 0.1,
+                 colors: Colors | None = None) -> None:
         self.stream = stream if stream is not None else sys.stderr
         if enabled is None:
             try:
@@ -400,6 +608,7 @@ class Spinner:
         self.enabled = bool(enabled)
         self.message = message
         self.interval = interval
+        self.colors = colors
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_len = 0
@@ -408,14 +617,17 @@ class Spinner:
     def _write_frame(self, frame: str) -> None:
         if not self.enabled:
             return
-        text = f"\r{frame} {self.message}"
+        plain = f"{frame} {self.message}"
+        text = plain
+        if self.colors is not None and self.colors.enabled:
+            text = self.colors.paint(plain, "sage")
         with self._lock:
             try:
-                self.stream.write(text)
+                self.stream.write("\r" + text)
                 self.stream.flush()
             except Exception:
                 return
-            self._last_len = len(text) - 1  # desconsidera o \r
+            self._last_len = visible_width(plain)
 
     def _clear(self) -> None:
         if not self.enabled:
@@ -490,5 +702,4 @@ def server_endpoint(env: dict[str, str] | None = None) -> tuple[str, int]:
 
 def iter_plain_lines(text: str) -> Iterable[str]:
     """Helper de diagnóstico: linhas sem escapes ANSI (uso em testes)."""
-    import re
-    return (re.sub(r"\x1b\[[0-9;]*m", "", line) for line in text.splitlines())
+    return (strip_ansi(line) for line in text.splitlines())

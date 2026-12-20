@@ -58,7 +58,7 @@ class ColorsTests(unittest.TestCase):
         c = ui.Colors.detect(TTYStringIO(), env={"TERM": "xterm-256color"})
         self.assertTrue(c.enabled)
         painted = c.paint("x", "primary")
-        self.assertIn("\x1b[38;2;20;66;39m", painted)
+        self.assertIn("\x1b[38;2;143;208;160m", painted)  # primary legível no escuro
         self.assertTrue(painted.endswith("\x1b[0m"))
         self.assertEqual(c.bold("b"), "\x1b[1mb\x1b[0m")
         self.assertIn("\x1b[", c.paint("ok", "cor-inexistente"))
@@ -88,12 +88,12 @@ class BannerFooterHelpTests(unittest.TestCase):
         self.assertIn("Kodama CLI", text)
         self.assertIn("Cérebro: mock", text)
         self.assertIn("Modo: approve_writes", text)
-        self.assertIn("Servidor: offline (127.0.0.1:8765)", text)
+        self.assertIn("Servidor: ○ offline (127.0.0.1:8765)", text)
         self.assertIn("Casa: /tmp/casa", text)
         self.assertNotIn("\x1b[", text)
         online = ui.render_banner(brain="opencode", mode="full_access",
                                   server="online", server_addr="127.0.0.1:8765")
-        self.assertIn("Servidor: online", online)
+        self.assertIn("Servidor: ● online", online)
         colored = ui.render_banner(colors=ui.Colors(True), brain="mock")
         self.assertIn("\x1b[", colored)
 
@@ -187,7 +187,7 @@ class ApprovalPromptTests(unittest.TestCase):
         }
         diff = "\n".join(f"-old{i}\n+new{i}" for i in range(6))
         text = ui.render_approval_prompt(req, diff=diff)
-        self.assertIn("+---", text)
+        self.assertIn("╭───", text)
         self.assertIn("Ferramenta: edit_file", text)
         self.assertIn("Alvo: arquivo src/app.py", text)
         self.assertIn("Risco: ALTO (classe C)", text)
@@ -393,10 +393,10 @@ class CliApprovalIntegrationTests(unittest.TestCase):
 
 class StatusTableTests(unittest.TestCase):
     def test_format_bar_and_usage_quotas(self):
-        self.assertEqual(ui.format_bar(3, 10), "[###-------] 30%")
-        self.assertEqual(ui.format_bar(20, 10), "[##########] 100%")
-        self.assertEqual(ui.format_bar(0, 0), "[##########] 100%")
-        self.assertEqual(ui.format_bar(0, 10), "[----------] 0%")
+        self.assertEqual(ui.format_bar(3, 10), "[███░░░░░░░] 30%")
+        self.assertEqual(ui.format_bar(20, 10), "[██████████] 100%")
+        self.assertEqual(ui.format_bar(0, 0), "[██████████] 100%")
+        self.assertEqual(ui.format_bar(0, 10), "[░░░░░░░░░░] 0%")
         usage = {
             "events": 4,
             "tokens_measured": True,
@@ -413,10 +413,10 @@ class StatusTableTests(unittest.TestCase):
         text = ui.render_usage(usage, quotas)
         self.assertIn("Uso e cotas reais", text)
         self.assertIn("2/10", text)
-        self.assertIn("[##--------] 20%", text)
+        self.assertIn("[██░░░░░░░░] 20%", text)
         self.assertIn("5/20", text)
         self.assertIn("100/200", text)
-        self.assertIn("[#####-----] 50%", text)
+        self.assertIn("[█████░░░░░] 50%", text)
         self.assertNotIn("desconhecida", text)
 
     def test_usage_without_quotas_and_without_usage(self):
@@ -459,7 +459,7 @@ class StatusTableTests(unittest.TestCase):
             self.assertIn(token, text)
         self.assertNotIn("\x1b[", text)
         # linhas da tabela têm a mesma largura
-        table_lines = [line for line in text.splitlines() if line.startswith(("+", "|"))]
+        table_lines = [line for line in text.splitlines() if line[:1] in "╭├│╰"]
         self.assertGreater(len(table_lines), 4)
         self.assertEqual(len({len(line) for line in table_lines}), 1)
         colored = ui.render_status(status, colors=ui.Colors(True), server="offline")
