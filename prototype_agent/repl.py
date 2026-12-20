@@ -16,6 +16,7 @@ from typing import Any, Callable, TextIO
 
 from . import terminal_ui
 from .model import BrainUnavailable
+from .policy import approval_target
 from .quotas import QuotaExceeded
 
 PROMPT = "❯ "
@@ -65,17 +66,12 @@ class AlwaysGranular:
     @staticmethod
     def _key(req: dict[str, Any]) -> tuple:
         tool = str(req.get("tool") or req.get("action") or "")
-        args = req.get("args") or {}
-        target = (req.get("path") or args.get("path") or args.get("src")
-                  or req.get("cwd") or args.get("cwd") or "")
-        if tool == "run_command":
-            import hashlib, json
-            raw = json.dumps(
-                {"argv": req.get("argv") or args.get("argv"),
-                 "cwd": req.get("cwd") or args.get("cwd")},
-                ensure_ascii=False, sort_keys=True, default=str)
-            target = "argv:" + hashlib.sha256(raw.encode()).hexdigest()
-        return (tool, str(target))
+        target = req.get("target")
+        if not isinstance(target, str) or not target:
+            target = approval_target(
+                tool, req.get("args") or {}, path=req.get("path"),
+                argv=req.get("argv"), cwd=req.get("cwd"))
+        return (tool, target)
 
     def allows(self, req: dict[str, Any]) -> bool:
         if str(req.get("action_class")) == "C":

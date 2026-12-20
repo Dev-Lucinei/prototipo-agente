@@ -23,7 +23,8 @@ from .delegation import OpenCodeDelegationClient
 from .events import EventLog
 from .executor import CommandDenied, Executor
 from .model import BrainUnavailable, MockBrain, OpenCodeBrain
-from .policy import PolicyGate, evaluate_action, DEFAULT_TOOL_MODE, ToolMode
+from .policy import (PolicyGate, approval_target, evaluate_action,
+                     DEFAULT_TOOL_MODE, ToolMode)
 from .quotas import QuotaExceeded, QuotaLimits
 from .tool_loop import ToolLoop, ToolLoopConfig, _args_summary
 from .tools import ToolContext, build_default_registry
@@ -154,20 +155,7 @@ class AgentDaemon:
     # --- aprovações vinculadas, uso único, com expiração -------------------
     def _approval_target(self, tool: str | None, args: dict | None,
                          path=None, argv=None, cwd=None) -> str:
-        args = args or {}
-        if tool == "run_command":
-            raw = json.dumps({"argv": argv if argv is not None else args.get("argv"),
-                              "cwd": cwd if cwd is not None else args.get("cwd")},
-                             ensure_ascii=False, sort_keys=True, default=str)
-            return "argv:" + hashlib.sha256(raw.encode()).hexdigest()
-        for key in ("path", "src", "dst"):
-            if args.get(key):
-                return f"{key}:{args[key]}"
-        if path:
-            return f"path:{path}"
-        if cwd or args.get("cwd"):
-            return f"cwd:{cwd or args.get('cwd')}"
-        return "tool"
+        return approval_target(tool, args, path=path, argv=argv, cwd=cwd)
 
     def _expire_approvals_locked(self) -> None:
         now = time.monotonic()

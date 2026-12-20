@@ -8,6 +8,8 @@ A decisão é registrada em log estruturado pelo daemon; este módulo não faz I
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import shlex
 from dataclasses import dataclass
 from enum import Enum
@@ -33,6 +35,48 @@ DEFAULT_TOOL_MODE = ToolMode.APPROVE_WRITES
 # Ferramentas B consideradas "escrita" (auto em approve-exec). Execução B não.
 _WRITE_B_TOOLS = {"write_file", "edit_file", "apply_patch"}
 _EXEC_B_TOOLS = set()  # run_command é classe C desde a Fase 3
+
+
+def _patch_paths(patch: str) -> list[str]:
+    """Caminhos-alvo de um unified diff (headers ---/+++), sem a/ b/."""
+    paths=set()
+    for line in patch.splitlines():
+        if line.startswith(('--- ','+++ ')):
+            raw=line[4:].strip().split('\t')[0].strip()
+            if raw and raw!='/dev/null':
+                paths.add(raw[2:] if raw[:2] in ('a/','b/') else raw)
+    return sorted(paths)
+
+
+def approval_target(tool, args=None, *, path=None, argv=None, cwd=None) -> str:
+    """Alvo canônico do [s]empre permitir: ferramenta+alvo, nunca genérico.
+
+    Sem alvo explícito, o alvo é o hash dos argumentos exatos — grant de
+    um argumento nunca cobre argumento diferente. apply_patch: alvo são
+    os caminhos do diff (conteúdo pode mudar, arquivo não).
+    """
+    args=args or {}
+    if tool in ('run_command','run_shell'):
+        raw=json.dumps(
+            {'argv': argv if argv is not None else args.get('argv'),
+             'command': args.get('command'),
+             'cwd': cwd if cwd is not None else args.get('cwd')},
+            ensure_ascii=False, sort_keys=True, default=str)
+        return 'argv:'+hashlib.sha256(raw.encode()).hexdigest()
+    if args.get('src') or args.get('dst'):
+        return f"src:{args.get('src')}|dst:{args.get('dst')}"
+    target_path=path or args.get('path')
+    if target_path:
+        return f'path:{target_path}'
+    patch=args.get('patch')
+    if isinstance(patch,str) and patch.strip():
+        paths=_patch_paths(patch)
+        if paths:
+            return 'patch-paths:'+','.join(paths)
+        return 'patch:'+hashlib.sha256(patch.encode()).hexdigest()
+    raw=json.dumps({'args':args,'path':path,'argv':argv,'cwd':cwd},
+                   ensure_ascii=False, sort_keys=True, default=str)
+    return 'args:'+hashlib.sha256(raw.encode()).hexdigest()
 
 
 @dataclass
