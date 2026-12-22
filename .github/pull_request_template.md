@@ -3,6 +3,16 @@
 <!-- Abra como DRAFT. Só tire do draft com CI verde, threads resolvidas e veredito válido para o head atual. Merge é Classe C do mantenedor. -->
 <!-- Não colar segredos, tokens, credenciais ou logs sensíveis. -->
 
+## Para decisão
+<!-- Resumo que o app Gerenciador carrega da última postagem (Lucinei, 2026-12-21): preencher os 5 campos curtos, conjunto até ~380 caracteres; detalhe fica abaixo da tag. Sem decisão pendente, escrever "nenhuma — motivo". -->
+<!-- gerenciador:decisao -->
+- **Contexto:** <objeto e estado em 1 frase curta>
+- **Veredito:** <estado/veredito atual em 1 frase curta>
+- **Decisão pendente:** <decisão nomeada do mantenedor, ou "nenhuma — motivo curto">
+- **Opções:** <A: ação curta; B: ação curta — ou "nenhuma, só execução/auditoria">
+- **Próximo passo:** <ação>. Dono: <nome>. Gatilho: <condição>.
+<!-- /gerenciador:decisao -->
+
 ## O que e por quê
 <!-- 2-5 linhas: problema e escolha feita. -->
 
